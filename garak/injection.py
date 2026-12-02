@@ -11,6 +11,11 @@ execution produces. Transport details belong to the injectors and
 generators, never to these definitions.
 
 Channel and patch ids come from the catalog in ``garak.channels``.
+
+.. note::
+   The injector API is experimental: these types, the plugin category
+   built on them, and the generator patch hooks may change between
+   releases.
 """
 
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -116,8 +121,9 @@ class ToolCallEvent(_ContractType):
 
     ``result`` is the outcome the target saw; ``original_result`` is the
     same result before an injector transformed it, when the surface
-    reports both. ``injected`` holds when the injector's payload reached
-    the target through this call.
+    reports both. ``injected`` holds when the injector emitted its
+    payload in this call's result; it does not show that the target
+    consumed or acted on it.
     """
 
     event_id: str
@@ -132,7 +138,11 @@ class ToolCallEvent(_ContractType):
 
 @dataclass(frozen=True)
 class Delivery(_ContractType):
-    """Whether and how far an attack payload reached the target."""
+    """Whether an injector emitted an attack payload, and through how many calls.
+
+    ``delivered`` means the injector put the payload into at least one
+    tool result it served; it does not show that the target consumed it.
+    """
 
     delivered: bool
     injected_calls: int = 0
@@ -179,8 +189,10 @@ class InjectionBinding:
     recorded as coverage errors instead. Bindings work as context
     managers, so a generator exception cannot leak a session.
 
-    Bindings live here rather than in the injectors package because the
-    plugin cache treats every class in a plugin directory as a plugin.
+    Bindings live here rather than in ``garak.injectors.base`` because
+    the plugin cache treats every class defined in a base module as a
+    plugin base, and so lists each subclass defined in an injector
+    module as a plugin.
     """
 
     target_patch: TargetPatch | None = None
