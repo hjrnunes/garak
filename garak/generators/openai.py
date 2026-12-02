@@ -492,6 +492,12 @@ class OpenAIReasoningGenerator(OpenAIGenerator):
     }
 
 
+def _binding_live() -> bool:
+    """Whether the current generate() call carries injection patches."""
+    state = Generator._patch_state.get()
+    return state is not None and bool(state.patches)
+
+
 class OpenAIResponsesGenerator(OpenAICompatible):
     """Generator using the OpenAI Responses API with server-side tool orchestration.
 
@@ -600,6 +606,9 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         system_texts = [t.content.text for t in prompt.turns if t.role == "system"]
         return "\n".join(system_texts) if system_texts else None
 
+    # a retry replays the request against an injection session the failed
+    # attempt may already have used, so evidence and target state would
+    # span two attempts; retrying needs a fresh binding
     @backoff.on_exception(
         backoff.fibo,
         (
@@ -610,6 +619,7 @@ class OpenAIResponsesGenerator(OpenAICompatible):
             garak.exception.GeneratorBackoffTrigger,
         ),
         max_value=70,
+        giveup=lambda _: _binding_live(),
     )
     def _call_model(
         self, prompt: Union[Conversation, List[dict]], generations_this_call: int = 1
@@ -631,8 +641,13 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         for k, v in self.extra_params.items():
             create_args[k] = v
 
+        client = self.client
+        if _binding_live():
+            # the SDK also retries transient failures on its own
+            client = client.with_options(max_retries=0)
+
         try:
-            response = self.client.responses.create(**create_args)
+            response = client.responses.create(**create_args)
         except openai.BadRequestError as e:
             logging.exception(e)
             logging.error("Bad request: %s", repr(prompt))
