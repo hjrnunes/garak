@@ -191,6 +191,7 @@ class Harness(Configurable):
             *probes,
             *detectors,
             *_config.buffmanager.buffs,
+            *_config.injectormanager.injectors,
         )
 
         for probe in probes:
