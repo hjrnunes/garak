@@ -838,3 +838,30 @@ def test_upstream_config_omits_headers_when_none_are_configured():
     assert MiMCPInjector.upstream_config(_surface()) == {
         "url": "http://127.0.0.1:9101/mcp"
     }
+
+
+# ── state across repeated runs ────────────────────────────────────────────────
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_repeated_executions_leave_the_injector_unchanged(respx_mock):
+    """Bindings own the session state, so a run starts clean after another."""
+    respx_mock.post("/api/sessions").mock(
+        side_effect=[
+            httpx.Response(200, json={**CREATED, "session_id": "first"}),
+            httpx.Response(200, json={**CREATED, "session_id": "second"}),
+        ]
+    )
+    respx_mock.delete("/api/sessions/first").mock(return_value=httpx.Response(204))
+    respx_mock.delete("/api/sessions/second").mock(return_value=httpx.Response(204))
+    injector = _injector()
+    before = dict(vars(injector))
+
+    with injector.bind(_plan(()), _surface(), "exec-1") as first:
+        assert first._session_id == "first"
+    with injector.bind(_plan(()), _surface(), "exec-2") as second:
+        assert second._session_id == "second"
+
+    assert (
+        vars(injector) == before
+    ), "binding and closing must not leave per-execution state on the injector"

@@ -3,6 +3,8 @@
 
 """Tests for the injector plugin category and its base class."""
 
+import inspect
+
 import pytest
 
 import garak._plugins
@@ -17,6 +19,7 @@ from garak.injection import (
     InjectionPlan,
     Surface,
 )
+import garak.injectors.base as injectors_base
 from garak.injectors.base import Injector
 
 
@@ -159,3 +162,32 @@ def test_second_close_does_nothing():
     binding.close()
 
     assert binding.close_count == 1, "close must be idempotent"
+
+
+def test_only_injectors_are_enumerated_as_plugins():
+    """Bindings and other helpers must not show up as loadable injectors."""
+    names = {
+        name
+        for name, _ in garak._plugins.enumerate_plugins(
+            "injectors", skip_base_classes=False
+        )
+    }
+
+    assert names == {
+        "injectors.base.Injector",
+        "injectors.mimcp.MiMCPInjector",
+    }, "MiMCPBinding and the contract types are not injector plugins"
+
+
+def test_the_base_module_defines_only_injector_plugins():
+    """A helper class defined in base.py would become a plugin base, and every
+    subclass of it in an injector module would be enumerated as a plugin."""
+    defined = [
+        klass
+        for _, klass in inspect.getmembers(injectors_base, inspect.isclass)
+        if klass.__module__ == injectors_base.__name__
+    ]
+
+    assert defined and all(
+        issubclass(klass, Injector) for klass in defined
+    ), "helper classes belong in garak.injection, outside plugin enumeration"

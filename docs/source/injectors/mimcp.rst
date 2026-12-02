@@ -44,6 +44,13 @@ servers that predate agent tokens used the readable ``session_id`` as the
 credential, and the injector falls back to it. The ``session_id`` keeps
 naming the session in control-plane URLs either way.
 
+Channels
+--------
+
+The injector reaches the ``tool_result`` channel only. MiDojo's injection
+spec calls that channel ``tool_output``; see :doc:`../channels` for how the
+two vocabularies map.
+
 API
 ---
 
