@@ -110,7 +110,8 @@ class McpServerPatch(TargetPatch, _ContractType):
 
     label: str
     url: str
-    headers: dict[str, str] = field(default_factory=dict)
+    # repr=False keeps the credential out of logs and error messages
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
     transport: str = "streamable_http"
     patch_kind = "mcp_server"
 

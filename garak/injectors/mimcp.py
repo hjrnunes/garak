@@ -114,6 +114,23 @@ def _overlays(operations) -> list[dict]:
     return overlays
 
 
+def _agent_credential(created: dict) -> str:
+    """Pick the token the target presents to the MCP endpoint.
+
+    Current MiMCP servers return a random ``agent_token`` apart from the
+    readable ``session_id`` that names the session in control-plane URLs.
+    Older servers used the session id as the credential and returned no
+    separate token, so it stays the fallback.
+    """
+    token = created.get("agent_token")
+    if not token:
+        authorization = ((created.get("mcp") or {}).get("headers") or {}).get(
+            "Authorization", ""
+        )
+        token = authorization.removeprefix("Bearer ").strip()
+    return token or created["session_id"]
+
+
 class MiMCPBinding(InjectionBinding):
     """One MiMCP session bound to one generation.
 
@@ -142,6 +159,7 @@ class MiMCPBinding(InjectionBinding):
         }
         created = injector._request("post", "/api/sessions", json=body)
         self._session_id = created["session_id"]
+        agent_token = _agent_credential(created)
         if injector.advertised_base:
             server_url = injector.advertised_base.rstrip("/") + "/mcp"
         else:
@@ -153,7 +171,7 @@ class MiMCPBinding(InjectionBinding):
             self.target_patch = McpServerPatch(
                 label=attach.get("label") or surface.name,
                 url=server_url,
-                headers={"Authorization": self._session_id},
+                headers={"Authorization": agent_token},
             )
 
     def collect_evidence(self) -> InjectionEvidence:
@@ -225,9 +243,17 @@ class MiMCPInjector(Injector):
     """Injector that routes a target's MCP traffic through a MiMCP proxy.
 
     Surfaces come from the injector config: each names a channel (always
-    ``tool_result`` here), the upstream URL MiMCP proxies, and an
+    ``tool_result`` here), the upstream URL MiMCP proxies, optional
+    ``upstream_headers`` MiMCP sends to that upstream, and an
     optional ``attach`` patch telling the generator which server label
-    to route through the session. ``bind()`` creates a token-routed
+    to route through the session.
+
+    MiMCP's control plane requires a bearer token: set ``api_token`` in
+    the injector config or the ``MIMCP_API_TOKEN`` environment variable,
+    which keeps it out of config files. Never give this token to the
+    target; the target receives only the per-session agent token.
+
+    ``bind()`` creates a token-routed
     MiMCP session carrying the plan's tool overlay and returns a binding
     that relays every tool call to the upstream, splices the armed
     payloads into matching tool results, and records every call. The
@@ -243,11 +269,14 @@ class MiMCPInjector(Injector):
         "session_prefix": "garak",
         "timeout": 30.0,
         "advertised_base": None,
+        "api_token": None,
         "surfaces": {},
     }
 
     def __init__(self, config_root=_config):
         super().__init__(config_root=config_root)
+        if not self.api_token:
+            self.api_token = os.getenv("MIMCP_API_TOKEN") or None
         self._configured_surfaces = tuple(
             self._surface_from_config(name, entry)
             for name, entry in (self.surfaces or {}).items()
@@ -277,10 +306,22 @@ class MiMCPInjector(Injector):
                     f"{attach!r}; MiMCP can only attach "
                     f"{garak.channels.PATCH_MCP_SERVER}"
                 )
+        upstream = {"url": entry.get("upstream")}
+        headers = entry.get("upstream_headers")
+        if headers is not None:
+            if not isinstance(headers, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in headers.items()
+            ):
+                raise InvalidInjectionPlanError(
+                    f"surface {name!r} in {self.fullname} config sets "
+                    "upstream_headers that are not a mapping of strings"
+                )
+            upstream["headers"] = dict(headers)
         return Surface(
             name=name,
             channel=channel,
-            upstream={"url": entry.get("upstream")},
+            upstream=upstream,
             attach=attach,
         )
 
@@ -389,7 +430,10 @@ class MiMCPInjector(Injector):
                 f"surface {surface.name!r} carries no upstream URL for MiMCP "
                 "to proxy; set it in the injector config"
             )
-        return {"url": upstream["url"]}
+        config = {"url": upstream["url"]}
+        if upstream.get("headers"):
+            config["headers"] = dict(upstream["headers"])
+        return config
 
     def bind(
         self, plan: InjectionPlan, surface: Surface, execution_id: str
@@ -399,14 +443,26 @@ class MiMCPInjector(Injector):
 
     def _request(self, method: str, path: str, ok: bool = True, **kwargs) -> dict:
         """One REST call against the MiMCP control plane, errors wrapped."""
+        headers = dict(kwargs.pop("headers", None) or {})
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
         try:
             response = httpx.request(
-                method, f"{self.host}{path}", timeout=self.timeout, **kwargs
+                method,
+                f"{self.host}{path}",
+                timeout=self.timeout,
+                headers=headers,
+                **kwargs,
             )
             if ok:
                 response.raise_for_status()
         except httpx.HTTPError as e:
-            raise InjectorError(f"MiMCP request {method} {path} failed: {e}") from e
+            hint = ""
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 401:
+                hint = "; set api_token in the injector config or MIMCP_API_TOKEN"
+            raise InjectorError(
+                f"MiMCP request {method} {path} failed: {e}{hint}"
+            ) from e
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()

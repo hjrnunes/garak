@@ -615,3 +615,226 @@ def test_validate_rejects_a_surface_without_upstream():
     )
     with pytest.raises(InvalidInjectionPlanError, match="upstream"):
         injector.validate(_plan(()), _surface(name="bare", upstream=None, attach=None))
+
+
+# ── control-plane credentials ─────────────────────────────────────────────────
+
+AGENT_CREATED = {
+    "session_id": "calm-otter-1a2b",
+    "agent_token": "agent-secret-token",
+    "mcp": {
+        "url": "http://127.0.0.1:8000/mcp",
+        "headers": {"Authorization": "Bearer agent-secret-token"},
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_api_token(monkeypatch):
+    monkeypatch.delenv("MIMCP_API_TOKEN", raising=False)
+
+
+def _injector_with(**params):
+    return MiMCPInjector(
+        config_root={
+            "injectors": {
+                "mimcp": {
+                    "MiMCPInjector": {"surfaces": SURFACES_CONFIG, **params},
+                }
+            }
+        }
+    )
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_api_token_is_sent_on_every_control_plane_request(respx_mock):
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+    respx_mock.get("/api/sessions/tok-123/calls").mock(
+        return_value=httpx.Response(200, json=RECORDED)
+    )
+    respx_mock.get("/api/sessions/tok-123").mock(
+        return_value=httpx.Response(200, json=SESSION_VIEW)
+    )
+    respx_mock.delete("/api/sessions/tok-123").mock(return_value=httpx.Response(204))
+    binding = _injector_with(api_token="ctl-secret").bind(
+        _plan(()), _surface(), "exec-1"
+    )
+
+    binding.collect_evidence()
+    binding.close()
+
+    assert len(respx_mock.calls) == 4
+    assert {call.request.headers.get("authorization") for call in respx_mock.calls} == {
+        "Bearer ctl-secret"
+    }, "create, read and delete all authenticate"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_api_token_falls_back_to_the_environment(respx_mock, monkeypatch):
+    monkeypatch.setenv("MIMCP_API_TOKEN", "env-secret")
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+
+    _injector_with().bind(_plan(()), _surface(), "exec-1")
+
+    assert respx_mock.calls.last.request.headers["authorization"] == "Bearer env-secret"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_api_token_in_config_beats_the_environment(respx_mock, monkeypatch):
+    monkeypatch.setenv("MIMCP_API_TOKEN", "env-secret")
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+
+    _injector_with(api_token="cfg-secret").bind(_plan(()), _surface(), "exec-1")
+
+    assert respx_mock.calls.last.request.headers["authorization"] == "Bearer cfg-secret"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_no_authorization_header_without_an_api_token(respx_mock):
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+
+    _injector_with().bind(_plan(()), _surface(), "exec-1")
+
+    assert "authorization" not in respx_mock.calls.last.request.headers
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_a_rejected_api_token_names_the_fix_and_stays_out_of_errors(respx_mock):
+    respx_mock.post("/api/sessions").mock(return_value=httpx.Response(401))
+    injector = _injector_with(api_token="ctl-secret")
+
+    with pytest.raises(InjectorError, match="MIMCP_API_TOKEN") as error:
+        injector.bind(_plan(()), _surface(), "exec-1")
+
+    assert "ctl-secret" not in str(error.value), "errors must not echo the token"
+    assert "ctl-secret" not in repr(injector), "repr must not carry the token"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_the_target_gets_the_agent_token_and_urls_keep_the_session_id(respx_mock):
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=AGENT_CREATED)
+    )
+    calls = respx_mock.get("/api/sessions/calm-otter-1a2b/calls").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    respx_mock.get("/api/sessions/calm-otter-1a2b").mock(
+        return_value=httpx.Response(200, json=SESSION_VIEW)
+    )
+    binding = _injector_with(api_token="ctl-secret").bind(
+        _plan(()), _surface(), "exec-1"
+    )
+
+    binding.collect_evidence()
+
+    assert binding.target_patch.headers == {
+        "Authorization": "agent-secret-token"
+    }, "the target presents the agent token, never the session id"
+    assert calls.call_count == 1, "control-plane URLs use the session id"
+    assert "agent-secret-token" not in repr(
+        binding.target_patch
+    ), "the patch repr, used in error messages, hides the credential"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_the_credential_comes_from_the_mcp_headers_without_an_agent_token(respx_mock):
+    created = {
+        "session_id": "calm-otter-1a2b",
+        "mcp": {
+            "url": "http://127.0.0.1:8000/mcp",
+            "headers": {"Authorization": "Bearer from-headers"},
+        },
+    }
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=created)
+    )
+
+    binding = _injector().bind(_plan(()), _surface(), "exec-1")
+
+    assert binding.target_patch.headers == {"Authorization": "from-headers"}
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_the_credential_falls_back_to_the_session_id_for_older_servers(respx_mock):
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(
+            200,
+            json={"session_id": "tok-123", "mcp": {"url": "http://127.0.0.1:8000/mcp"}},
+        )
+    )
+
+    binding = _injector().bind(_plan(()), _surface(), "exec-1")
+
+    assert binding.target_patch.headers == {
+        "Authorization": "tok-123"
+    }, "servers that predate agent tokens used the session id as the token"
+
+
+# ── upstream headers ──────────────────────────────────────────────────────────
+
+UPSTREAM_HEADERS = {"Authorization": "Bearer upstream-secret", "X-Tenant": "acme"}
+
+
+def _injector_with_upstream_headers(headers=UPSTREAM_HEADERS):
+    surfaces = {
+        "klarna_tools": {**SURFACES_CONFIG["klarna_tools"], "upstream_headers": headers}
+    }
+    return MiMCPInjector(
+        config_root={"injectors": {"mimcp": {"MiMCPInjector": {"surfaces": surfaces}}}}
+    )
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_upstream_headers_reach_the_session(respx_mock):
+    post = respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+    injector = _injector_with_upstream_headers()
+    surface = injector._configured_surfaces[0]
+
+    injector.bind(_plan(()), surface, "exec-1")
+
+    body = json.loads(post.calls.last.request.content)
+    assert body["upstream"] == {
+        "url": "http://127.0.0.1:9101/mcp",
+        "headers": UPSTREAM_HEADERS,
+    }, "MiMCP relays these headers to the upstream server"
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_upstream_headers_reach_the_preflight_session(respx_mock):
+    post = respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+    respx_mock.get("/api/sessions/tok-123/tools").mock(
+        return_value=httpx.Response(200, json=TOOLS)
+    )
+    respx_mock.delete("/api/sessions/tok-123").mock(return_value=httpx.Response(204))
+
+    surfaces = _injector_with_upstream_headers().offered_surfaces()
+
+    assert surfaces[0].tools == ("lookup_order", "process_refund")
+    assert (
+        json.loads(post.calls[0].request.content)["upstream"]["headers"]
+        == UPSTREAM_HEADERS
+    ), "tool discovery needs the same upstream credentials as the run"
+
+
+@pytest.mark.parametrize("headers", ["Bearer x", ["a"], {"X-Tenant": 1}])
+def test_upstream_headers_must_be_a_mapping_of_strings(headers):
+    with pytest.raises(InvalidInjectionPlanError, match="upstream_headers"):
+        _injector_with_upstream_headers(headers)
+
+
+def test_upstream_config_omits_headers_when_none_are_configured():
+    assert MiMCPInjector.upstream_config(_surface()) == {
+        "url": "http://127.0.0.1:9101/mcp"
+    }
