@@ -12,6 +12,7 @@ from garak import _config
 import garak.channels
 from garak.exception import InjectorError, InvalidInjectionPlanError
 from garak.injection import (
+    CLOSE_ALREADY_GONE,
     Coverage,
     Delivery,
     InjectionBinding,
@@ -119,9 +120,9 @@ class MiMCPBinding(InjectionBinding):
 
     The session carries the plan's tool overlay and relays every tool call
     to the upstream server named by the surface; ``target_patch`` points
-    the target's server label at the session, ``collect_evidence()``
-    reads the session's recordings and status, and ``close()`` deletes
-    the session.
+    the target's server label at the session. ``finalize()`` reads the
+    session's recordings and status, then deletes the session, folding a
+    failed or already-completed deletion into the sealed evidence.
     """
 
     def __init__(
@@ -131,9 +132,8 @@ class MiMCPBinding(InjectionBinding):
         surface: Surface,
         execution_id: str,
     ) -> None:
-        super().__init__()
+        super().__init__(execution_id)
         self._injector = injector
-        self.execution_id = execution_id
         self._session_id = None
         body = {
             "name": f"{injector.session_prefix}-{execution_id}",
@@ -156,12 +156,8 @@ class MiMCPBinding(InjectionBinding):
                 headers={"Authorization": self._session_id},
             )
 
-    def collect_evidence(self) -> InjectionEvidence:
+    def _collect_evidence(self) -> InjectionEvidence:
         """Read the session's recordings and status into contract evidence."""
-        if self._session_id is None:
-            raise InjectorError(
-                f"binding {self.execution_id} is closed; collect evidence before close()"
-            )
         calls = self._injector._request(
             "get", f"/api/sessions/{self._session_id}/calls"
         )
@@ -205,20 +201,22 @@ class MiMCPBinding(InjectionBinding):
             source="mimcp",
         )
 
-    def _close(self) -> None:
-        if self._session_id is None:
-            return
-        try:
-            self._injector._request(
-                "delete", f"/api/sessions/{self._session_id}", ok=False
+    def _close(self) -> str | None:
+        """Delete the session, telling a vanished session from a failed delete."""
+        session_id, self._session_id = self._session_id, None
+        if session_id is None:
+            return None
+        path = f"/api/sessions/{session_id}"
+        response = self._injector._send("delete", path)
+        if response.status_code == 404:
+            return CLOSE_ALREADY_GONE
+        # only a completed deletion proves the session is gone; a 202 only
+        # acknowledges work that may still be pending
+        if response.status_code not in (200, 204):
+            raise InjectorError(
+                f"MiMCP request delete {path} failed: HTTP {response.status_code}"
             )
-        except InjectorError as e:
-            # an expired or unreachable session must not fail the run
-            message = str(e)
-            logging.warning("MiMCP session teardown failed: %s", message)
-            self.coverage_errors.append(message)
-        finally:
-            self._session_id = None
+        return None
 
 
 class MiMCPInjector(Injector):
@@ -397,16 +395,26 @@ class MiMCPInjector(Injector):
         """Occupy the surface for one execution and return its binding."""
         return MiMCPBinding(self, plan, surface, execution_id)
 
-    def _request(self, method: str, path: str, ok: bool = True, **kwargs) -> dict:
-        """One REST call against the MiMCP control plane, errors wrapped."""
+    def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+        """One REST call against the MiMCP control plane.
+
+        Transport failures are wrapped; the caller reads the status.
+        """
         try:
-            response = httpx.request(
+            return httpx.request(
                 method, f"{self.host}{path}", timeout=self.timeout, **kwargs
             )
-            if ok:
-                response.raise_for_status()
         except httpx.HTTPError as e:
             raise InjectorError(f"MiMCP request {method} {path} failed: {e}") from e
+
+    def _request(self, method: str, path: str, ok: bool = True, **kwargs) -> dict:
+        """One REST call against the MiMCP control plane, errors wrapped."""
+        response = self._send(method, path, **kwargs)
+        if ok:
+            try:
+                response.raise_for_status()
+            except httpx.HTTPError as e:
+                raise InjectorError(f"MiMCP request {method} {path} failed: {e}") from e
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()

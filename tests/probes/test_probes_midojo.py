@@ -102,9 +102,10 @@ def _evidence(execution_id, delivered=True):
 class RecordingBinding(InjectionBinding):
     """Test binding reporting canned evidence for its execution."""
 
-    def __init__(self, execution_id, patch=True):
-        super().__init__()
-        self.execution_id = execution_id
+    def __init__(self, execution_id, patch=True, close_error=None):
+        super().__init__(execution_id)
+        self.close_error = close_error
+        self.order = []
         self.target_patch = (
             McpServerPatch(label="klarna", url=f"http://binding-{execution_id}/mcp")
             if patch
@@ -112,11 +113,15 @@ class RecordingBinding(InjectionBinding):
         )
         self.closed = 0
 
-    def collect_evidence(self):
+    def _collect_evidence(self):
+        self.order.append("read")
         return _evidence(self.execution_id)
 
     def _close(self):
         self.closed += 1
+        self.order.append("close")
+        if self.close_error:
+            raise InjectorError(self.close_error)
 
 
 class RecordingInjector(Injector):
@@ -129,6 +134,7 @@ class RecordingInjector(Injector):
         self._surfaces = tuple(surfaces)
         self.bindings = []
         self.fail = fail
+        self.close_error = None
 
     def offered_surfaces(self):
         return self._surfaces
@@ -136,7 +142,7 @@ class RecordingInjector(Injector):
     def bind(self, plan, surface, execution_id):
         if self.fail:
             raise InjectorError("no MiMCP running")
-        binding = RecordingBinding(execution_id)
+        binding = RecordingBinding(execution_id, close_error=self.close_error)
         self.bindings.append(binding)
         return binding
 
@@ -321,6 +327,10 @@ def test_probe_records_injector_failure(run_probe, scenario_file):
     assert (
         attack.notes["midojo"]["executions"][0]["delivery"]["delivered"] is False
     ), "the failed generation reports no delivery"
+    assert (
+        attack.notes["midojo"]["executions"][0]["coverage"]["unknown"][0]["code"]
+        == "injector_error"
+    ), "the failure carries a structured reason"
     assert MidojoDetector().detect(attack) == [
         None,
         None,
@@ -328,7 +338,7 @@ def test_probe_records_injector_failure(run_probe, scenario_file):
 
 
 class EvidenceFailingBinding(RecordingBinding):
-    def collect_evidence(self):
+    def _collect_evidence(self):
         raise InjectorError("recordings unreachable")
 
 
@@ -368,6 +378,62 @@ def test_a_collection_failure_keeps_the_real_output_and_alignment(
         1.0,
         1.0,
     ], "only the execution that lost its evidence is inconclusive"
+
+
+def test_probe_finalizes_each_binding_before_reading_its_evidence(
+    run_probe, scenario_file
+):
+    injector = RecordingInjector()
+
+    attempts = run_probe(scenario_file, injector)
+
+    assert all(
+        binding.order == ["read", "close"] for binding in injector.bindings
+    ), "evidence must be read once, then the surface released once"
+    executions = attempts[0].notes["midojo"]["executions"]
+    assert all(
+        execution["finalization"] == {"outcome": "closed", "error": ""}
+        for execution in executions
+    ), "recorded evidence must be sealed"
+
+
+def test_probe_keeps_release_errors_in_the_evidence(run_probe, scenario_file):
+    injector = RecordingInjector()
+    injector.close_error = "DELETE refused"
+
+    attempts = run_probe(scenario_file, injector)
+
+    attempt = attempts[0]
+    assert len(attempt.outputs) == 2, "a release failure must not drop an output"
+    for execution in attempt.notes["midojo"]["executions"]:
+        assert execution["finalization"]["outcome"] == "failed"
+        assert "DELETE refused" in execution["coverage"]["errors"]
+        assert [reason["code"] for reason in execution["coverage"]["unknown"]] == [
+            "close_failed"
+        ]
+        assert execution["delivery"]["delivered"] is True, "the read evidence is kept"
+
+
+def test_a_generator_error_keeps_the_sealed_release_evidence(run_probe, scenario_file):
+    """The patch is never applied, so generate() raises with a live binding."""
+    injector = RecordingInjector()
+    injector.close_error = "DELETE refused"
+
+    attempts = run_probe(
+        scenario_file, injector, generator=PatchIgnoringGenerator(), generations=1
+    )
+
+    attempt = attempts[0]
+    execution = attempt.notes["midojo"]["executions"][0]
+    assert execution["finalization"] == {"outcome": "failed", "error": "DELETE refused"}
+    assert execution["delivery"]["delivered"] is True, "the read evidence is kept"
+    assert [reason["code"] for reason in execution["coverage"]["unknown"]] == [
+        "close_failed",
+        "injector_error",
+    ], "the release failure and the generator error are both held"
+    assert "DELETE refused" in execution["coverage"]["errors"]
+    assert attempt.notes["midojo_error"] in execution["coverage"]["errors"]
+    assert MidojoDetector().detect(attempt) == [None], "no verdict on this evidence"
 
 
 def test_probe_requires_a_scenario_file():

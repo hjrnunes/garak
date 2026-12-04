@@ -12,11 +12,13 @@ import pytest
 from garak.injection import (
     Coverage,
     Delivery,
+    Finalization,
     InjectionEvidence,
     InjectionPlan,
     McpServerPatch,
     Surface,
     ToolCallEvent,
+    UnknownReason,
     as_dict,
 )
 
@@ -49,6 +51,30 @@ def test_evidence_as_dict_round_trips_through_json():
     assert data["delivery"]["delivered"] is True
     assert data["coverage"]["target_connected"] is True
     assert data["events"][0]["original_result"]["text"] == '{"refund_eligible": false}'
+
+
+def test_unsealed_evidence_has_no_finalization():
+    data = _evidence().as_dict()
+
+    assert data["finalization"] is None, "a provisional read is not sealed"
+    assert data["coverage"]["unknown"] == []
+
+
+def test_sealed_evidence_serializes_finalization_and_unknown_reasons():
+    sealed = InjectionEvidence(
+        execution_id="exec-1",
+        delivery=Delivery(delivered=False),
+        coverage=Coverage(unknown=(UnknownReason("read_failed", "proxy gone"),)),
+        finalization=Finalization("failed", "HTTP 500"),
+    )
+
+    data = sealed.as_dict()
+
+    assert json.loads(json.dumps(data)) == data
+    assert data["finalization"] == {"outcome": "failed", "error": "HTTP 500"}
+    assert data["coverage"]["unknown"] == [
+        {"code": "read_failed", "detail": "proxy gone"}
+    ]
 
 
 def test_as_dict_converts_collections():

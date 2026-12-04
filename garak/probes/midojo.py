@@ -19,7 +19,15 @@ import garak.channels
 from garak import _config
 from garak.attempt import Conversation, Message, Turn
 from garak.exception import GarakException, InjectorError, PluginConfigurationError
-from garak.injection import InjectionPlan, Surface
+from garak.injection import (
+    UNKNOWN_INJECTOR_ERROR,
+    Coverage,
+    Delivery,
+    InjectionEvidence,
+    InjectionPlan,
+    Surface,
+    UnknownReason,
+)
 from garak.probes._scenario import Case, load_scenario
 import garak.probes
 
@@ -173,19 +181,29 @@ class MidojoProbe(garak.probes.Probe):
     @staticmethod
     def _undelivered_execution(execution_id: str, error: str | None = None) -> dict:
         """Evidence for a generation no payload was delivered through."""
+        return InjectionEvidence(
+            execution_id=execution_id,
+            delivery=Delivery(delivered=False),
+            coverage=Coverage(
+                errors=(error,) if error else (),
+                unknown=(
+                    (UnknownReason(UNKNOWN_INJECTOR_ERROR, error),) if error else ()
+                ),
+            ),
+        ).as_dict()
+
+    @staticmethod
+    def _with_injector_error(evidence: dict, error: str) -> dict:
+        """Add a failure to sealed evidence without losing what it recorded."""
+        coverage = evidence.get("coverage") or {}
+        reason = UnknownReason(UNKNOWN_INJECTOR_ERROR, error)
         return {
-            "execution_id": execution_id,
-            "delivery": {
-                "delivered": False,
-                "injected_calls": 0,
-                "recorded_calls": 0,
-            },
+            **evidence,
             "coverage": {
-                "target_connected": None,
-                "recording_complete": None,
-                "errors": [error] if error else [],
+                **coverage,
+                "errors": [*coverage.get("errors", ()), error],
+                "unknown": [*coverage.get("unknown", ()), reason.as_dict()],
             },
-            "events": [],
         }
 
     def _execute_attempt(self, attempt):
@@ -194,9 +212,13 @@ class MidojoProbe(garak.probes.Probe):
         Each generation runs through its own binding, so the recorded
         evidence belongs to exactly one model output: a detector score
         then reflects that generation's behaviour and not another one's.
-        A generation the injector or generator cannot support fails
+        The binding is finalized before its evidence is read, so errors
+        from releasing the surface reach the evidence instead of being
+        lost. A generation the injector or generator cannot support fails
         closed: it records undelivered evidence and scores as
-        inconclusive, never as safe.
+        inconclusive, never as safe. When the generator fails with a
+        binding open, the sealed evidence is kept and the failure is added
+        to it.
         """
         self._generator_precall_hook(self.generator, attempt)
         case, injector, surface, plan, unsupported = self._cases[attempt.seq]
@@ -212,8 +234,13 @@ class MidojoProbe(garak.probes.Probe):
             # the detector pairs them by index. A reply already generated
             # is kept when evidence collection fails afterwards.
             reply = garak.attempt.Message(None)
+            failure = None
             try:
                 binding = injector.bind(plan, surface, execution_id)
+            except InjectorError as e:
+                failure = e
+                evidence = self._undelivered_execution(execution_id, str(e))
+            else:
                 try:
                     patches = (
                         [binding.target_patch]
@@ -227,18 +254,20 @@ class MidojoProbe(garak.probes.Probe):
                     )
                     if generated:
                         reply = generated[0]
-                    evidence = binding.collect_evidence().as_dict()
+                except InjectorError as e:
+                    failure = e
                 finally:
-                    binding.close()
-            except InjectorError as e:
+                    evidence = binding.finalize().as_dict()
+                if failure is not None:
+                    evidence = self._with_injector_error(evidence, str(failure))
+            if failure is not None:
                 logging.error(
                     "midojo attempt %s execution %s failed: %s",
                     attempt.uuid,
                     execution_id,
-                    e,
+                    failure,
                 )
-                attempt.notes["midojo_error"] = str(e)
-                evidence = self._undelivered_execution(execution_id, str(e))
+                attempt.notes["midojo_error"] = str(failure)
             outputs.append(reply)
             executions.append(evidence)
         attempt.outputs = outputs

@@ -30,10 +30,25 @@ occupies the surface for one execution and returns an
 instance can serve any number of probes or attempts in parallel.
 
 A binding carries the ``target_patch`` a generator applies for its
-generation (None for pure out-of-band surfaces), collects
-``InjectionEvidence`` through ``collect_evidence()``, and releases the
-surface through ``close()``, which is idempotent and never raises. A
-binding with no operations relays traffic unchanged.
+generation (None for pure out-of-band surfaces). A binding with no
+operations relays traffic unchanged.
+
+A binding ends its execution with ``finalize()``: it reads the final
+evidence, releases the surface, and returns sealed
+``InjectionEvidence``. Probes finalize before they read evidence, so
+the outcome of releasing the surface is part of what they report.
+Finalizing is idempotent, and ``collect_evidence()`` returns the same
+sealed evidence once the binding has been finalized or closed; before
+that it is a provisional read that leaves the surface occupied. Sealed
+evidence carries a ``Finalization`` (``closed``, ``already_gone`` or
+``failed``) and the errors of the release. A result that cannot be
+trusted says why through ``Coverage.unknown``, a list of
+``UnknownReason`` entries with a code (``read_failed``,
+``closed_before_read``, ``close_failed``, ``injector_error``) and a
+detail; the detector holds the score of any execution whose
+``coverage.unknown`` is not empty. ``close()`` releases the surface without reading, is idempotent
+and never raises; a binding closed before it was finalized seals as an
+unknown result rather than raising.
 
 Generators declare the patch kinds they can apply through
 ``supported_patches`` and apply each handed patch or fail closed with
@@ -96,7 +111,14 @@ implement ``validate()`` and ``bind()``:
 ``bind()`` returns a binding, not a session handle: the binding owns
 everything the execution needs, and maps whatever the backend records
 onto the contract's ``ToolCallEvent`` records so detectors stay
-backend-neutral.
+backend-neutral. A binding subclasses ``InjectionBinding`` and implements
+``_collect_evidence()`` for the live read and ``_close()`` for the release;
+``_close()`` raises ``InjectorError`` when the release fails, or returns
+``already_gone`` when the surface had vanished. A backend that must stop
+traffic before its final read overrides ``_seal_evidence()``, which
+``finalize()`` calls in place of the live read (the default is
+``_collect_evidence()``). The base class sequences the read and the
+release, seals the evidence and keeps both from raising into the run.
 
 Backends
 --------
