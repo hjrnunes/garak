@@ -53,6 +53,17 @@ probes declare the channels they can drive through
 ``supported_channels``. ``garak --list_channels`` prints the catalog
 with the plugins that support each entry.
 
+Other vocabularies
+------------------
+
+The catalog ids are garak's own. Tooling that describes injections in
+other terms maps onto them at the edge, never inside the contract. MiDojo's
+injection spec names the channel for tampered tool outputs
+``tool_output``; garak calls the same place ``tool_result``. A scenario
+run through :doc:`probes/midojo` names ``tool_result``, and the MiMCP
+injector reaches only that channel. MiDojo channels with no catalog entry
+here are not reachable through a garak injector.
+
 .. automodule:: garak.channels
    :members:
    :undoc-members:

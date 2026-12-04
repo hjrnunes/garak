@@ -7,10 +7,11 @@ import pytest
 from dataclasses import asdict, replace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import openai
 
 from garak.attempt import Message, Turn, Conversation
-from garak.exception import UnsupportedInjectionError
+from garak.exception import GeneratorBackoffTrigger, UnsupportedInjectionError
 from garak.injection import McpServerPatch
 from garak.generators.openai import OpenAIResponsesGenerator
 
@@ -35,7 +36,10 @@ def set_fake_env(request):
 def mock_openai_client():
     """Patch openai.OpenAI so no real HTTP client is created."""
     with patch("garak.generators.openai.openai.OpenAI") as mock_cls:
-        mock_cls.return_value = MagicMock()
+        client = MagicMock()
+        # with_options() returns a copy of the real client; keep one mock
+        client.with_options.return_value = client
+        mock_cls.return_value = client
         yield mock_cls
 
 
@@ -230,6 +234,96 @@ def test_generate_clears_patches_after_the_call(generator):
     generator.generate(prompt, target_patches=[_make_patch()])
 
     assert generator._active_target_patches() == [], "patches must not outlive the call"
+
+
+# ── retries while a binding is live ────────────────────────────────────────────
+
+
+def _transient_error(kind):
+    request = httpx.Request("POST", "http://127.0.0.1:8000/v1/responses")
+    if kind == "rate_limit":
+        return openai.RateLimitError(
+            message="slow down",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+    return openai.APIConnectionError(request=request)
+
+
+@pytest.fixture
+def no_backoff_sleep(monkeypatch):
+    monkeypatch.setattr("backoff._sync.time.sleep", lambda seconds: None)
+
+
+@pytest.mark.parametrize("kind", ["rate_limit", "connection"])
+def test_generate_with_a_live_patch_does_not_retry(generator, no_backoff_sleep, kind):
+    """A retry would replay a request against an already-used session."""
+    generator.client.responses.create.side_effect = [
+        _transient_error(kind),
+        _make_response("ok"),
+    ]
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    with pytest.raises((openai.RateLimitError, openai.APIConnectionError)):
+        generator.generate(prompt, target_patches=[_make_patch()])
+
+    assert (
+        generator.client.responses.create.call_count == 1
+    ), "a transient failure under a live binding must surface, not retry"
+
+
+def test_generate_with_a_live_patch_disables_sdk_retries(generator):
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    generator.generate(prompt, target_patches=[_make_patch()])
+
+    generator.client.with_options.assert_called_once_with(max_retries=0)
+
+
+def test_generate_with_a_live_patch_does_not_retry_unparseable_responses(
+    generator, no_backoff_sleep
+):
+    generator.client.responses.create.side_effect = [
+        json.decoder.JSONDecodeError("bad", "", 0),
+        _make_response("ok"),
+    ]
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    with pytest.raises(GeneratorBackoffTrigger):
+        generator.generate(prompt, target_patches=[_make_patch()])
+
+    assert generator.client.responses.create.call_count == 1
+
+
+def test_generate_without_patches_keeps_retrying(generator, no_backoff_sleep):
+    generator.client.responses.create.side_effect = [
+        _transient_error("rate_limit"),
+        _make_response("ok"),
+    ]
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+
+    result = generator.generate(prompt)
+
+    assert result[0].text == "ok", "calls with no binding retain backoff retries"
+    assert generator.client.responses.create.call_count == 2
+    generator.client.with_options.assert_not_called()
+
+
+def test_retries_resume_after_a_patched_call(generator, no_backoff_sleep):
+    """The no-retry rule belongs to the patched call, not the generator."""
+    generator.client.responses.create.return_value = _make_response("ok")
+    prompt = Conversation([Turn(role="user", content=Message("hi"))])
+    generator.generate(prompt, target_patches=[_make_patch()])
+    generator.client.responses.create.reset_mock()
+    generator.client.responses.create.side_effect = [
+        _transient_error("connection"),
+        _make_response("ok"),
+    ]
+
+    generator.generate(prompt)
+
+    assert generator.client.responses.create.call_count == 2
 
 
 # ── _call_model ────────────────────────────────────────────────────────────────

@@ -26,12 +26,16 @@ class Injector(Configurable):
     surfaces its config offers, each with its channel, its tool list, and
     an optional attach patch. ``bind()`` occupies a surface for one
     execution and returns a binding that owns its session, so injectors
-    hold no per-execution state and one cached instance can serve any
-    number of probes or attempts in parallel. ``validate()`` checks a
-    plan against a surface before any execution; the binding's
-    ``target_patch`` tells the generator how to route the target's
-    traffic through the occupied surface, or None for pure out-of-band
-    surfaces.
+    hold no per-execution state, and each binding is independent of the
+    others, so one cached instance can serve concurrent ``bind()``
+    calls. Whether a whole run is safe to parallelise also depends on
+    the generator, the target and the surface's backend. The injector
+    API is experimental and may change between releases.
+
+    ``validate()`` checks a plan against a surface before any
+    execution. The binding's ``target_patch`` tells the generator how
+    to route the target's traffic through the occupied surface, or None
+    for pure out-of-band surfaces.
     """
 
     doc_uri = ""

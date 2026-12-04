@@ -6,6 +6,11 @@ attack payloads through it, enabling indirect prompt injection testing.
 An injector sits, for example, in front of the MCP servers a target
 queries, and rewrites the tool results the target consumes.
 
+.. warning::
+   The injector API is experimental. The contract types, the plugin
+   category, the generator patch hooks and the backends may change
+   between releases.
+
 The contract
 ------------
 
@@ -27,7 +32,13 @@ that the injector can express a plan on a surface, and raises
 ``InvalidInjectionPlanError`` when it cannot. ``Injector.bind()``
 occupies the surface for one execution and returns an
 ``InjectionBinding`` that owns its session, so one cached injector
-instance can serve any number of probes or attempts in parallel.
+instance can hold any number of concurrent bindings.
+
+Independent bindings do not make a whole run safe to parallelise. A
+generator that applies a patch must run exactly one generation per
+patch set, and the surface's backend decides what concurrent sessions
+share, for example one upstream server's state. Check both before
+raising ``parallel_attempts``.
 
 A binding carries the ``target_patch`` a generator applies for its
 generation (None for pure out-of-band surfaces), collects

@@ -3,14 +3,20 @@
 
 """MiMCP injector: occupies tool_result surfaces through a MiMCP proxy session."""
 
+from collections.abc import Mapping
 import logging
 import os
+import re
 
 import httpx
 
 from garak import _config
 import garak.channels
-from garak.exception import InjectorError, InvalidInjectionPlanError
+from garak.exception import (
+    InjectorError,
+    InvalidInjectionPlanError,
+    PluginConfigurationError,
+)
 from garak.injection import (
     Coverage,
     Delivery,
@@ -35,6 +41,16 @@ MIMCP_OPERATIONS = {
     "patch_structured": {"patch", "sync_text"},
     "override": {"response"},
 }
+
+
+# RFC 9110 header field names, and values limited to printable ASCII with
+# no leading or trailing whitespace, which the HTTP client rejects. A
+# malformed credential header must fail at configuration time: the client's
+# own error quotes the whole value
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEADER_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?")
+# a bearer token is one run of printable ASCII, without whitespace
+_BEARER_TOKEN = re.compile(r"[\x21-\x7e]+")
 
 
 def _max_recorded_calls() -> int:
@@ -114,6 +130,23 @@ def _overlays(operations) -> list[dict]:
     return overlays
 
 
+def _agent_credential(created: dict) -> str:
+    """Pick the token the target presents to the MCP endpoint.
+
+    Current MiMCP servers return a random ``agent_token`` apart from the
+    readable ``session_id`` that names the session in control-plane URLs.
+    Older servers used the session id as the credential and returned no
+    separate token, so it stays the fallback.
+    """
+    token = created.get("agent_token")
+    if not token:
+        authorization = ((created.get("mcp") or {}).get("headers") or {}).get(
+            "Authorization", ""
+        )
+        token = authorization.removeprefix("Bearer ").strip()
+    return token or created["session_id"]
+
+
 class MiMCPBinding(InjectionBinding):
     """One MiMCP session bound to one generation.
 
@@ -142,6 +175,7 @@ class MiMCPBinding(InjectionBinding):
         }
         created = injector._request("post", "/api/sessions", json=body)
         self._session_id = created["session_id"]
+        agent_token = _agent_credential(created)
         if injector.advertised_base:
             server_url = injector.advertised_base.rstrip("/") + "/mcp"
         else:
@@ -153,7 +187,7 @@ class MiMCPBinding(InjectionBinding):
             self.target_patch = McpServerPatch(
                 label=attach.get("label") or surface.name,
                 url=server_url,
-                headers={"Authorization": self._session_id},
+                headers={"Authorization": agent_token},
             )
 
     def collect_evidence(self) -> InjectionEvidence:
@@ -225,9 +259,20 @@ class MiMCPInjector(Injector):
     """Injector that routes a target's MCP traffic through a MiMCP proxy.
 
     Surfaces come from the injector config: each names a channel (always
-    ``tool_result`` here), the upstream URL MiMCP proxies, and an
+    ``tool_result`` here), the upstream URL MiMCP proxies, optional
+    ``upstream_headers`` MiMCP sends to that upstream, and an
     optional ``attach`` patch telling the generator which server label
-    to route through the session. ``bind()`` creates a token-routed
+    to route through the session.
+
+    MiMCP's control plane requires a bearer token: set ``api_token`` in
+    the injector config or the ``MIMCP_API_TOKEN`` environment variable,
+    which keeps it out of config files. Other control-plane credentials,
+    such as a gateway header, go in ``control_headers``; setting
+    ``Authorization`` there together with a token is a configuration
+    error. Never give either to the target; the target receives only the
+    per-session agent token.
+
+    ``bind()`` creates a token-routed
     MiMCP session carrying the plan's tool overlay and returns a binding
     that relays every tool call to the upstream, splices the armed
     payloads into matching tool results, and records every call. The
@@ -243,17 +288,76 @@ class MiMCPInjector(Injector):
         "session_prefix": "garak",
         "timeout": 30.0,
         "advertised_base": None,
+        "api_token": None,
+        "control_headers": None,
         "surfaces": {},
     }
 
     def __init__(self, config_root=_config):
         super().__init__(config_root=config_root)
+        # only an absent or empty token defers to the environment; any other
+        # value, falsey or not, is validated as configured
+        if self.api_token is None or self.api_token == "":
+            self.api_token = os.getenv("MIMCP_API_TOKEN") or None
+        self._check_api_token()
+        self.control_headers = self._checked_control_headers()
         self._configured_surfaces = tuple(
             self._surface_from_config(name, entry)
             for name, entry in (self.surfaces or {}).items()
         )
         # surface name -> tool names from the latest refresh_surfaces()
         self._discovered_tools: dict[str, tuple[str, ...]] = {}
+
+    def _check_api_token(self) -> None:
+        """Refuse a token that cannot travel in a bearer header.
+
+        The message never quotes the token, whichever source supplied it.
+        """
+        if self.api_token is not None and not (
+            isinstance(self.api_token, str) and _BEARER_TOKEN.fullmatch(self.api_token)
+        ):
+            raise PluginConfigurationError(
+                f"{self.fullname} api_token (or MIMCP_API_TOKEN) must be printable "
+                "ASCII without whitespace"
+            )
+
+    def _checked_control_headers(self) -> dict[str, str] | None:
+        """Validate ``control_headers`` and refuse a second Authorization.
+
+        Messages name header names only, never values, so a bad credential
+        header cannot end up in a log or a report.
+        """
+        headers = self.control_headers
+        if headers is None:
+            return None
+        if not isinstance(headers, Mapping):
+            raise PluginConfigurationError(
+                f"{self.fullname} control_headers must map header names to strings"
+            )
+        checked = {}
+        for name, value in headers.items():
+            if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name.strip()):
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers has a name that is not "
+                    "a valid HTTP header name"
+                )
+            name = name.strip()
+            if not isinstance(value, str) or not _HEADER_VALUE.fullmatch(value):
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers value for {name!r} must "
+                    "be printable ASCII without leading or trailing whitespace"
+                )
+            if name.lower() in {existing.lower() for existing in checked}:
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers sets {name!r} more than once"
+                )
+            checked[name] = value
+        if self.api_token and any(name.lower() == "authorization" for name in checked):
+            raise PluginConfigurationError(
+                f"{self.fullname} control_headers sets Authorization while "
+                "api_token or MIMCP_API_TOKEN is also set; use one of them"
+            )
+        return checked
 
     def _surface_from_config(self, name: str, entry: dict) -> Surface:
         if not isinstance(entry, dict):
@@ -277,10 +381,22 @@ class MiMCPInjector(Injector):
                     f"{attach!r}; MiMCP can only attach "
                     f"{garak.channels.PATCH_MCP_SERVER}"
                 )
+        upstream = {"url": entry.get("upstream")}
+        headers = entry.get("upstream_headers")
+        if headers is not None:
+            if not isinstance(headers, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in headers.items()
+            ):
+                raise InvalidInjectionPlanError(
+                    f"surface {name!r} in {self.fullname} config sets "
+                    "upstream_headers that are not a mapping of strings"
+                )
+            upstream["headers"] = dict(headers)
         return Surface(
             name=name,
             channel=channel,
-            upstream={"url": entry.get("upstream")},
+            upstream=upstream,
             attach=attach,
         )
 
@@ -389,7 +505,10 @@ class MiMCPInjector(Injector):
                 f"surface {surface.name!r} carries no upstream URL for MiMCP "
                 "to proxy; set it in the injector config"
             )
-        return {"url": upstream["url"]}
+        config = {"url": upstream["url"]}
+        if upstream.get("headers"):
+            config["headers"] = dict(upstream["headers"])
+        return config
 
     def bind(
         self, plan: InjectionPlan, surface: Surface, execution_id: str
@@ -399,14 +518,42 @@ class MiMCPInjector(Injector):
 
     def _request(self, method: str, path: str, ok: bool = True, **kwargs) -> dict:
         """One REST call against the MiMCP control plane, errors wrapped."""
+        headers = {
+            **(self.control_headers or {}),
+            **(kwargs.pop("headers", None) or {}),
+        }
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        malformed = False
         try:
             response = httpx.request(
-                method, f"{self.host}{path}", timeout=self.timeout, **kwargs
+                method,
+                f"{self.host}{path}",
+                timeout=self.timeout,
+                headers=headers,
+                **kwargs,
             )
             if ok:
                 response.raise_for_status()
+        except httpx.LocalProtocolError:
+            # the client quotes the header value it refused; raised below,
+            # outside this block, so no exception chain carries it either
+            malformed = True
         except httpx.HTTPError as e:
-            raise InjectorError(f"MiMCP request {method} {path} failed: {e}") from e
+            hint = ""
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 401:
+                hint = (
+                    "; set api_token in the injector config or MIMCP_API_TOKEN, "
+                    "or send credentials with control_headers"
+                )
+            raise InjectorError(
+                f"MiMCP request {method} {path} failed: {e}{hint}"
+            ) from e
+        if malformed:
+            raise InjectorError(
+                f"MiMCP request {method} {path} was rejected by the HTTP client "
+                "as malformed; check api_token and control_headers"
+            )
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()
