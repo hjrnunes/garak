@@ -16,6 +16,8 @@ Configuration
           MiMCPInjector:
             host: http://localhost:8000
             api_token: null   # or set MIMCP_API_TOKEN
+            control_headers:  # optional, e.g. for a gateway in front of MiMCP
+              X-Gateway-Key: <key>
             surfaces:
               orders:
                 channel: tool_result
@@ -33,10 +35,29 @@ Configuration
     reports. This is not the target's credential: never hand it to the
     target.
 
+``control_headers``
+    Extra headers for every control-plane request, as a mapping of header
+    names to string values. Use it when a gateway in front of MiMCP wants
+    its own credentials or an unauthenticated MiMCP needs only routing
+    headers. ``api_token`` is shorthand for ``Authorization: Bearer
+    <token>``, so setting ``Authorization`` here (in any letter case)
+    while ``api_token`` or ``MIMCP_API_TOKEN`` is set is a configuration
+    error. Names must be valid HTTP header names and values printable ASCII
+    with no leading or trailing whitespace; a token must be printable ASCII
+    without whitespace. Invalid ones are rejected when the injector loads,
+    without quoting the value.
+    Values written in a config file appear in the run's config record; for
+    a secret, prefer ``MIMCP_API_TOKEN``.
+
 ``upstream_headers``
     Headers MiMCP sends to the surface's upstream MCP server, for upstreams
     that need authentication. They apply both to the run's sessions and to
     the tool-discovery session.
+
+Control-plane credentials (``api_token``, ``control_headers``) and
+``upstream_headers`` are separate: none is merged into another, none is
+sent to the target, and none appears in ``repr()`` output or error
+messages.
 
 The target receives a separate per-session agent token, taken from the
 ``agent_token`` the control plane returns when it creates a session. MiMCP

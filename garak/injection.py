@@ -66,7 +66,9 @@ class Surface(_ContractType):
     name: str
     channel: str
     tools: tuple[str, ...] = ()
-    upstream: dict | None = None
+    # repr=False keeps upstream headers, which may carry credentials, out of
+    # logs and error messages
+    upstream: dict | None = field(default=None, repr=False)
     attach: dict | None = None
 
 

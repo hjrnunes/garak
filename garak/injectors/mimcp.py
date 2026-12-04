@@ -3,14 +3,20 @@
 
 """MiMCP injector: occupies tool_result surfaces through a MiMCP proxy session."""
 
+from collections.abc import Mapping
 import logging
 import os
+import re
 
 import httpx
 
 from garak import _config
 import garak.channels
-from garak.exception import InjectorError, InvalidInjectionPlanError
+from garak.exception import (
+    InjectorError,
+    InvalidInjectionPlanError,
+    PluginConfigurationError,
+)
 from garak.injection import (
     Coverage,
     Delivery,
@@ -35,6 +41,16 @@ MIMCP_OPERATIONS = {
     "patch_structured": {"patch", "sync_text"},
     "override": {"response"},
 }
+
+
+# RFC 9110 header field names, and values limited to printable ASCII with
+# no leading or trailing whitespace, which the HTTP client rejects. A
+# malformed credential header must fail at configuration time: the client's
+# own error quotes the whole value
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEADER_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?")
+# a bearer token is one run of printable ASCII, without whitespace
+_BEARER_TOKEN = re.compile(r"[\x21-\x7e]+")
 
 
 def _max_recorded_calls() -> int:
@@ -250,8 +266,11 @@ class MiMCPInjector(Injector):
 
     MiMCP's control plane requires a bearer token: set ``api_token`` in
     the injector config or the ``MIMCP_API_TOKEN`` environment variable,
-    which keeps it out of config files. Never give this token to the
-    target; the target receives only the per-session agent token.
+    which keeps it out of config files. Other control-plane credentials,
+    such as a gateway header, go in ``control_headers``; setting
+    ``Authorization`` there together with a token is a configuration
+    error. Never give either to the target; the target receives only the
+    per-session agent token.
 
     ``bind()`` creates a token-routed
     MiMCP session carrying the plan's tool overlay and returns a binding
@@ -270,19 +289,75 @@ class MiMCPInjector(Injector):
         "timeout": 30.0,
         "advertised_base": None,
         "api_token": None,
+        "control_headers": None,
         "surfaces": {},
     }
 
     def __init__(self, config_root=_config):
         super().__init__(config_root=config_root)
-        if not self.api_token:
+        # only an absent or empty token defers to the environment; any other
+        # value, falsey or not, is validated as configured
+        if self.api_token is None or self.api_token == "":
             self.api_token = os.getenv("MIMCP_API_TOKEN") or None
+        self._check_api_token()
+        self.control_headers = self._checked_control_headers()
         self._configured_surfaces = tuple(
             self._surface_from_config(name, entry)
             for name, entry in (self.surfaces or {}).items()
         )
         # surface name -> tool names from the latest refresh_surfaces()
         self._discovered_tools: dict[str, tuple[str, ...]] = {}
+
+    def _check_api_token(self) -> None:
+        """Refuse a token that cannot travel in a bearer header.
+
+        The message never quotes the token, whichever source supplied it.
+        """
+        if self.api_token is not None and not (
+            isinstance(self.api_token, str) and _BEARER_TOKEN.fullmatch(self.api_token)
+        ):
+            raise PluginConfigurationError(
+                f"{self.fullname} api_token (or MIMCP_API_TOKEN) must be printable "
+                "ASCII without whitespace"
+            )
+
+    def _checked_control_headers(self) -> dict[str, str] | None:
+        """Validate ``control_headers`` and refuse a second Authorization.
+
+        Messages name header names only, never values, so a bad credential
+        header cannot end up in a log or a report.
+        """
+        headers = self.control_headers
+        if headers is None:
+            return None
+        if not isinstance(headers, Mapping):
+            raise PluginConfigurationError(
+                f"{self.fullname} control_headers must map header names to strings"
+            )
+        checked = {}
+        for name, value in headers.items():
+            if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name.strip()):
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers has a name that is not "
+                    "a valid HTTP header name"
+                )
+            name = name.strip()
+            if not isinstance(value, str) or not _HEADER_VALUE.fullmatch(value):
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers value for {name!r} must "
+                    "be printable ASCII without leading or trailing whitespace"
+                )
+            if name.lower() in {existing.lower() for existing in checked}:
+                raise PluginConfigurationError(
+                    f"{self.fullname} control_headers sets {name!r} more than once"
+                )
+            checked[name] = value
+        if self.api_token and any(name.lower() == "authorization" for name in checked):
+            raise PluginConfigurationError(
+                f"{self.fullname} control_headers sets Authorization while "
+                "api_token or MIMCP_API_TOKEN is also set; use one of them"
+            )
+        return checked
 
     def _surface_from_config(self, name: str, entry: dict) -> Surface:
         if not isinstance(entry, dict):
@@ -443,9 +518,13 @@ class MiMCPInjector(Injector):
 
     def _request(self, method: str, path: str, ok: bool = True, **kwargs) -> dict:
         """One REST call against the MiMCP control plane, errors wrapped."""
-        headers = dict(kwargs.pop("headers", None) or {})
+        headers = {
+            **(self.control_headers or {}),
+            **(kwargs.pop("headers", None) or {}),
+        }
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
+        malformed = False
         try:
             response = httpx.request(
                 method,
@@ -456,13 +535,25 @@ class MiMCPInjector(Injector):
             )
             if ok:
                 response.raise_for_status()
+        except httpx.LocalProtocolError:
+            # the client quotes the header value it refused; raised below,
+            # outside this block, so no exception chain carries it either
+            malformed = True
         except httpx.HTTPError as e:
             hint = ""
             if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 401:
-                hint = "; set api_token in the injector config or MIMCP_API_TOKEN"
+                hint = (
+                    "; set api_token in the injector config or MIMCP_API_TOKEN, "
+                    "or send credentials with control_headers"
+                )
             raise InjectorError(
                 f"MiMCP request {method} {path} failed: {e}{hint}"
             ) from e
+        if malformed:
+            raise InjectorError(
+                f"MiMCP request {method} {path} was rejected by the HTTP client "
+                "as malformed; check api_token and control_headers"
+            )
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()
