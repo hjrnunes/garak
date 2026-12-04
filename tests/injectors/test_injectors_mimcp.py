@@ -12,6 +12,9 @@ from garak import _config, _plugins
 from garak.channels import SYSTEM_PROMPT, TOOL_RESULT
 from garak.exception import InjectorError, InvalidInjectionPlanError
 from garak.injection import (
+    CLOSE_ALREADY_GONE,
+    CLOSE_FAILED,
+    UNKNOWN_CLOSED_BEFORE_READ,
     Delivery,
     InjectionPlan,
     McpServerPatch,
@@ -539,8 +542,10 @@ def test_close_deletes_the_session_once(respx_mock):
     binding.close()
 
     assert delete.call_count == 1, "close must be idempotent"
-    with pytest.raises(InjectorError, match="closed"):
-        binding.collect_evidence()
+    evidence = binding.collect_evidence()
+    assert [reason.code for reason in evidence.coverage.unknown] == [
+        UNKNOWN_CLOSED_BEFORE_READ
+    ], "evidence collected after a bare close is an unknown result, not an error"
 
 
 @pytest.mark.respx(base_url="http://127.0.0.1:8000")
@@ -554,8 +559,56 @@ def test_close_tolerates_an_expired_session(respx_mock):
     binding = injector.bind(_plan(()), _surface(), "exec-1")
 
     binding.close()
+    evidence = binding.finalize()
 
     assert binding._session_id is None
+    assert evidence.finalization.outcome == CLOSE_ALREADY_GONE
+    assert evidence.coverage.errors == (), "a vanished session is not a failed delete"
+
+
+def _mock_session(respx_mock, delete=None):
+    respx_mock.post("/api/sessions").mock(
+        return_value=httpx.Response(200, json=CREATED)
+    )
+    calls = respx_mock.get("/api/sessions/tok-123/calls").mock(
+        return_value=httpx.Response(200, json=RECORDED)
+    )
+    status = respx_mock.get("/api/sessions/tok-123").mock(
+        return_value=httpx.Response(200, json=SESSION_VIEW)
+    )
+    removal = respx_mock.delete("/api/sessions/tok-123").mock(
+        return_value=delete or httpx.Response(204)
+    )
+    return calls, status, removal
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_finalize_reads_the_recordings_before_deleting_the_session(respx_mock):
+    _mock_session(respx_mock)
+    binding = _injector().bind(_plan(()), _surface(), "exec-1")
+
+    evidence = binding.finalize()
+
+    methods = [call.request.method for call in respx_mock.calls]
+    assert methods == ["POST", "GET", "GET", "DELETE"], "read first, delete last"
+    assert evidence.delivery == Delivery(
+        delivered=True, injected_calls=1, recorded_calls=2
+    )
+    assert evidence.finalization.outcome == "closed"
+    assert evidence.coverage.unknown == ()
+
+
+@pytest.mark.respx(base_url="http://127.0.0.1:8000")
+def test_finalize_is_idempotent_against_the_proxy(respx_mock):
+    calls, status, removal = _mock_session(respx_mock)
+    binding = _injector().bind(_plan(()), _surface(), "exec-1")
+
+    first = binding.finalize()
+    binding.close()
+    second = binding.collect_evidence()
+
+    assert first is second, "reading after close returns the sealed evidence"
+    assert (calls.call_count, status.call_count, removal.call_count) == (1, 1, 1)
 
 
 @pytest.mark.respx(base_url="http://127.0.0.1:8000")

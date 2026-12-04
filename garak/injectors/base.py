@@ -27,7 +27,10 @@ class Injector(Configurable):
     an optional attach patch. ``bind()`` occupies a surface for one
     execution and returns a binding that owns its session, so injectors
     hold no per-execution state and one cached instance can serve any
-    number of probes or attempts in parallel. ``validate()`` checks a
+    number of probes or attempts in parallel. The binding's
+    ``finalize()`` reads and seals the execution's evidence before it
+    releases the surface, so release failures reach the evidence.
+    ``validate()`` checks a
     plan against a surface before any execution; the binding's
     ``target_patch`` tells the generator how to route the target's
     traffic through the occupied surface, or None for pure out-of-band

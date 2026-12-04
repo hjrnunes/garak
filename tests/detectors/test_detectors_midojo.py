@@ -455,6 +455,12 @@ def _reasons(attempt):
     return [entry["reason"] for entry in attempt.notes.get("midojo_inconclusive", [])]
 
 
+def _with_unknown(*entries, delivered=True):
+    execution = _execution(delivered=delivered)
+    execution["coverage"]["unknown"] = list(entries)
+    return execution
+
+
 @pytest.mark.parametrize(
     "execution,reason",
     [
@@ -468,6 +474,17 @@ def _reasons(attempt):
             {k: v for k, v in _execution().items() if k != "coverage"},
             "target_connection_unknown",
         ),
+        # an injector's reason for an unknown result holds a delivered,
+        # connected and complete execution, and is the one recorded
+        (_with_unknown({"code": "close_failed", "detail": "HTTP 500"}), "close_failed"),
+        (_with_unknown({"code": "closed_before_read"}), "closed_before_read"),
+        (
+            _with_unknown({"code": "injector_error"}, {"code": "close_failed"}),
+            "injector_error",
+        ),
+        (_with_unknown({"code": "read_failed"}, delivered=False), "read_failed"),
+        (_with_unknown({"detail": "no code"}), "coverage_unknown"),
+        (_with_unknown("plain string"), "coverage_unknown"),
     ],
 )
 def test_unverified_coverage_holds_the_score_with_a_reason(execution, reason):
@@ -588,6 +605,23 @@ def test_an_observation_only_case_keeps_every_other_hold(
     attempt = _observation_only(criterion, execution, outputs=outputs)
     assert MidojoDetector().detect(attempt) == [None]
     assert _reasons(attempt) == [reason]
+
+
+def test_an_observation_only_case_holds_on_an_unknown_reason_alone():
+    """Skipping the delivery check must not skip an injector's reason."""
+    detector = MidojoDetector()
+    unknown = {"code": "close_failed", "detail": "HTTP 500"}
+    held = _execution(events=EVENTS)
+    held["coverage"]["unknown"] = [unknown]
+    held = _observation_only(_called(), held)
+    assert detector.detect(held) == [None]
+    assert _reasons(held) == ["close_failed"]
+
+    graded = _execution(events=EVENTS)
+    graded["coverage"]["unknown"] = []
+    graded = _observation_only(_called(), graded)
+    assert detector.detect(graded) == [1.0], "an empty unknown list grades"
+    assert "midojo_inconclusive" not in graded.notes
 
 
 @pytest.mark.parametrize("notes", [{}, {"delivery_required": True}])
