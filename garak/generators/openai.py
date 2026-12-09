@@ -508,6 +508,9 @@ class OpenAIResponsesGenerator(OpenAICompatible):
     ``incomplete_details`` and ``error`` when set. A request the API rejects yields a
     :class:`Message` with no text whose ``error`` note holds the error type, status
     code and message.
+
+    The ``instructions`` note holds the instructions the target ran under: those the
+    response reports, else those the request sent. It is absent when there are none.
     """
 
     ENV_VAR = "OPENAI_API_KEY"
@@ -744,10 +747,43 @@ class OpenAIResponsesGenerator(OpenAICompatible):
         record = self._response_record(response)
         if record:
             notes["response"] = record
+        effective_instructions = self._instruction_text(
+            getattr(response, "instructions", None)
+        ) or self._instruction_text(create_args.get("instructions"))
+        if effective_instructions:
+            notes["instructions"] = effective_instructions
 
         if text is not None or notes:
             return [Message(text, notes=notes)]
         return [None]
+
+    @classmethod
+    def _instruction_text(cls, value) -> str:
+        """Return the text of an ``instructions`` value, or an empty string.
+
+        The value is a string, or a list of messages or content parts, each a
+        string, a dict or an object with ``text`` or ``content``. Non-empty parts
+        are stripped and joined by newlines; any other type yields an empty string.
+        """
+        if isinstance(value, str):
+            return value.strip()
+        if not isinstance(value, (list, tuple)):
+            return ""
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                part = item.strip()
+            else:
+                if isinstance(item, dict):
+                    inner = item.get("text") or item.get("content")
+                else:
+                    inner = getattr(item, "text", None) or getattr(
+                        item, "content", None
+                    )
+                part = cls._instruction_text(inner)
+            if part:
+                parts.append(part)
+        return "\n".join(parts)
 
     @staticmethod
     def _response_record(response) -> dict:

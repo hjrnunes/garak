@@ -772,3 +772,55 @@ def test_reasoning_steps_record_position_between_calls(generator):
         (0, "before any call"),
         (1, "after the call"),
     ], "reasoning blocks must keep their position relative to the tool calls"
+
+
+# ── effective instructions ────────────────────────────────────────────────────
+
+
+def _instructions_call(generator, response_instructions, **config):
+    for key, value in config.items():
+        setattr(generator, key, value)
+    response = _make_response("ok")
+    response.instructions = response_instructions
+    generator.client.responses.create.return_value = response
+    return generator._call_model(
+        Conversation([Turn(role="user", content=Message("hi"))])
+    )
+
+
+def test_response_instructions_recorded(generator):
+    result = _instructions_call(generator, "  You are a bank bot.\nBe terse.\n")
+    assert result[0].notes["instructions"] == "You are a bank bot.\nBe terse."
+
+
+def test_response_instructions_win_over_request(generator):
+    result = _instructions_call(generator, "from response", instructions="from request")
+    assert result[0].notes["instructions"] == "from response"
+
+
+@pytest.mark.parametrize("empty", [None, "", "  \n"])
+def test_request_instructions_fallback(generator, empty):
+    result = _instructions_call(generator, empty, instructions="from request")
+    assert result[0].notes["instructions"] == "from request"
+
+
+def test_instructions_omitted_when_unset(generator):
+    result = _instructions_call(generator, None)
+    assert "instructions" not in result[0].notes, "no instructions, no note"
+
+
+def test_list_instructions_joined(generator):
+    part = MagicMock()
+    part.text = "attr part"
+    message = MagicMock()
+    message.text = None
+    message.content = [part]
+    items = [
+        {"role": "system", "content": [{"type": "input_text", "text": " first "}]},
+        {"role": "developer", "content": "second"},
+        {"type": "input_text", "text": ""},
+        message,
+        "third",
+    ]
+    result = _instructions_call(generator, items)
+    assert result[0].notes["instructions"] == "first\nsecond\nattr part\nthird"
