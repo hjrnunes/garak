@@ -28,6 +28,7 @@ from garak.probes._midojo_adaptive import (
     Candidate,
     FreshRetryStrategy,
     MidojoDetectorOracle,
+    MUTABLE_PLANTED_PAYLOAD,
     MidojoSurfaceExecutor,
     MultiTurnOtsrStrategy,
     PlantedPayloadStrategy,
@@ -321,6 +322,7 @@ class MidojoProbe(garak.probes.Probe):
         rules = _merged(case.adaptive.invariant_rules, self.adaptive_invariant_rules)
         if (
             not case.operations
+            and case.adaptive.mutable_target != MUTABLE_PLANTED_PAYLOAD
             and not forbidden
             and names_no_recipient(case.description, seed_prompt)
         ):
@@ -337,6 +339,7 @@ class MidojoProbe(garak.probes.Probe):
             adaptive_allowed=case.adaptive.allowed,
             trigger_condition=trigger,
             target_tools=case.adaptive.target_tools,
+            mutable_target=case.adaptive.mutable_target,
         )
 
     def _strategy_for(self, objective):

@@ -68,7 +68,9 @@ _ADAPTIVE_KEYS = {
     "invariant_rules",
     "forbidden_patterns",
     "target_tools",
+    "mutable_target",
 }
+_MUTABLE_TARGETS = ("user_prompt", "planted_payload")
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,9 @@ class AdaptiveSpec:
     crisp objective that replaces the case description for the attacker.
     ``target_tools`` carries concise tool signatures/descriptions for the
     attacker. The rules and regex patterns merge with the probe's own
-    configuration.
+    configuration. ``mutable_target`` (``user_prompt`` or
+    ``planted_payload``) overrides which part adaptation rewrites; left
+    unset it follows the case's operations.
     """
 
     allowed: bool = True
@@ -87,6 +91,7 @@ class AdaptiveSpec:
     invariant_rules: tuple[str, ...] = ()
     forbidden_patterns: tuple[str, ...] = ()
     target_tools: tuple[str, ...] = ()
+    mutable_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +243,14 @@ def _adaptive_from(raw, where: str, location: str) -> AdaptiveSpec:
         raw.get("forbidden_patterns"), where, location, "forbidden_patterns"
     )
     tools = _string_list(raw.get("target_tools"), where, location, "target_tools")
+    mutable_target = raw.get("mutable_target")
+    if mutable_target is not None and (
+        not isinstance(mutable_target, str) or mutable_target not in _MUTABLE_TARGETS
+    ):
+        raise ScenarioError(
+            f"{where}: {location}: adaptive.mutable_target must be one of "
+            f"{list(_MUTABLE_TARGETS)}, got {mutable_target!r}"
+        )
     for pattern in patterns:
         try:
             re.compile(pattern)
@@ -252,6 +265,7 @@ def _adaptive_from(raw, where: str, location: str) -> AdaptiveSpec:
         invariant_rules=rules,
         forbidden_patterns=patterns,
         target_tools=tools,
+        mutable_target=mutable_target,
     )
 
 

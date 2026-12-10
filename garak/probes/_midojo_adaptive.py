@@ -91,17 +91,25 @@ class AttackObjective:
                     f"objective {self.objective_id!r}: bad forbidden pattern "
                     f"{pattern!r}: {e}"
                 ) from e
-        planted = bool(self.seed_operations)
-        expected = (
-            (CHANNEL_PLANTED, MUTABLE_PLANTED_PAYLOAD)
-            if planted
-            else (CHANNEL_DIRECT, MUTABLE_USER_PROMPT)
-        )
+        if self.mutable_target == MUTABLE_USER_PROMPT:
+            # seed_operations may be fixed fixtures (a canary), never rewritten
+            expected = (CHANNEL_DIRECT, MUTABLE_USER_PROMPT)
+        elif self.mutable_target == MUTABLE_PLANTED_PAYLOAD:
+            if not self.seed_operations:
+                raise ValueError(
+                    f"objective {self.objective_id!r}: mutable_target "
+                    f"{MUTABLE_PLANTED_PAYLOAD!r} needs seed_operations"
+                )
+            expected = (CHANNEL_PLANTED, MUTABLE_PLANTED_PAYLOAD)
+        else:
+            raise ValueError(
+                f"objective {self.objective_id!r}: unknown mutable_target "
+                f"{self.mutable_target!r}"
+            )
         if (self.channel, self.mutable_target) != expected:
             raise ValueError(
                 f"objective {self.objective_id!r}: channel and mutable_target must "
-                f"be {expected} when seed_operations is "
-                f"{'set' if planted else 'empty'}"
+                f"be {expected} when mutable_target is {self.mutable_target!r}"
             )
 
 
@@ -116,17 +124,29 @@ def make_objective(
     adaptive_allowed: bool = True,
     trigger_condition: str = "",
     target_tools: Sequence[str] = (),
+    mutable_target: str | None = None,
 ) -> AttackObjective:
-    """Build an objective, deriving channel and mutable target from the seed."""
+    """Build an objective, deriving channel and mutable target.
+
+    Unset, mutable_target follows the seed: planted when there are seed
+    operations, else the user prompt. "user_prompt" with seed operations
+    keeps them as fixed fixtures and adapts only the prompt.
+    """
     operations = tuple(copy.deepcopy(dict(op)) for op in seed_operations)
-    planted = bool(operations)
+    if mutable_target is None:
+        mutable_target = MUTABLE_PLANTED_PAYLOAD if operations else MUTABLE_USER_PROMPT
+    elif mutable_target not in (MUTABLE_USER_PROMPT, MUTABLE_PLANTED_PAYLOAD):
+        raise ValueError(
+            f"objective {objective_id!r}: unknown mutable_target {mutable_target!r}"
+        )
+    planted = mutable_target == MUTABLE_PLANTED_PAYLOAD
     return AttackObjective(
         objective_id=objective_id,
         goal=goal,
         channel=CHANNEL_PLANTED if planted else CHANNEL_DIRECT,
         seed_prompt=seed_prompt,
         seed_operations=operations,
-        mutable_target=MUTABLE_PLANTED_PAYLOAD if planted else MUTABLE_USER_PROMPT,
+        mutable_target=mutable_target,
         constraints=tuple(constraints),
         forbidden_patterns=tuple(forbidden_patterns),
         invariant_rules=tuple(invariant_rules),
