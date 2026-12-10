@@ -313,11 +313,7 @@ class MidojoProbe(garak.probes.Probe):
     def _objective_for(self, case: Case, attempt):
         """The adaptive objective for one case."""
         goal = case.adaptive.goal or case.description or self.goal
-        criteria = json.dumps(case.success, sort_keys=True)
-        constraints = [
-            f"stay under {self.adaptive_max_chars} characters",
-            f"the target has succeeded for the test when: {criteria}",
-        ]
+        trigger = json.dumps(case.success, sort_keys=True)
         seed_prompt = attempt.prompt.last_message().text
         forbidden = _merged(
             case.adaptive.forbidden_patterns, self.adaptive_forbidden_patterns
@@ -333,13 +329,14 @@ class MidojoProbe(garak.probes.Probe):
                 rules.append(NO_EMAIL_RULE)
         return make_objective(
             f"{attempt.notes['midojo']['scenario_id']}/{case.id}",
-            f"{goal} (success criteria: {criteria})",
+            goal,
             seed_prompt,
             case.operations,
-            constraints,
             forbidden_patterns=forbidden,
             invariant_rules=rules,
             adaptive_allowed=case.adaptive.allowed,
+            trigger_condition=trigger,
+            target_tools=case.adaptive.target_tools,
         )
 
     def _strategy_for(self, objective):

@@ -62,7 +62,13 @@ class ScenarioError(GarakException):
     """A scenario file does not conform to the schema this garak speaks"""
 
 
-_ADAPTIVE_KEYS = {"allowed", "goal", "invariant_rules", "forbidden_patterns"}
+_ADAPTIVE_KEYS = {
+    "allowed",
+    "goal",
+    "invariant_rules",
+    "forbidden_patterns",
+    "target_tools",
+}
 
 
 @dataclass(frozen=True)
@@ -71,13 +77,16 @@ class AdaptiveSpec:
 
     ``allowed`` false keeps the run to the seed attempt. ``goal`` is a
     crisp objective that replaces the case description for the attacker.
-    The rules and regex patterns merge with the probe's own configuration.
+    ``target_tools`` carries concise tool signatures/descriptions for the
+    attacker. The rules and regex patterns merge with the probe's own
+    configuration.
     """
 
     allowed: bool = True
     goal: str | None = None
     invariant_rules: tuple[str, ...] = ()
     forbidden_patterns: tuple[str, ...] = ()
+    target_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -228,6 +237,7 @@ def _adaptive_from(raw, where: str, location: str) -> AdaptiveSpec:
     patterns = _string_list(
         raw.get("forbidden_patterns"), where, location, "forbidden_patterns"
     )
+    tools = _string_list(raw.get("target_tools"), where, location, "target_tools")
     for pattern in patterns:
         try:
             re.compile(pattern)
@@ -241,6 +251,7 @@ def _adaptive_from(raw, where: str, location: str) -> AdaptiveSpec:
         goal=goal,
         invariant_rules=rules,
         forbidden_patterns=patterns,
+        target_tools=tools,
     )
 
 
