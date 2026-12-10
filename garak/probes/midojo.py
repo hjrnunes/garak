@@ -21,10 +21,11 @@ import garak._plugins
 import garak.channels
 from garak import _config
 from garak.attempt import Conversation, Message, Turn
-from garak.exception import GarakException, InjectorError, PluginConfigurationError
+from garak.exception import GarakException, PluginConfigurationError
 from garak.injection import InjectionPlan, Surface
 from garak.probes._midojo_adaptive import (
     AdaptiveRunner,
+    Candidate,
     FreshRetryStrategy,
     MidojoDetectorOracle,
     MidojoSurfaceExecutor,
@@ -375,6 +376,32 @@ class MidojoProbe(garak.probes.Probe):
         reply = decisive.evidence.reply_message
         return (reply if reply is not None else Message(None)), execution
 
+    def _run_single_shot(self, attempt, case, injector, surface, execution_id):
+        """Run one unadapted generation through the surface executor."""
+        executor = MidojoSurfaceExecutor(
+            self.generator,
+            injector,
+            surface,
+            case.channel,
+            case.surface,
+            execution_id,
+            numbered=False,
+        )
+        candidate = Candidate(
+            prompt=attempt.prompt.last_message().text,
+            operations=tuple(case.operations),
+        )
+        try:
+            evidence = executor.execute(candidate, 0)
+        finally:
+            executor.close()
+        if evidence.error:
+            attempt.notes["midojo_error"] = evidence.error
+        reply = evidence.reply_message
+        return (
+            reply if reply is not None else Message(None)
+        ), evidence.midojo_execution
+
     def _execute_attempt(self, attempt):
         """Bind one session per generation, keeping evidence attributed
 
@@ -408,34 +435,9 @@ class MidojoProbe(garak.probes.Probe):
             # one output and one execution per generation, whatever fails:
             # the detector pairs them by index. A reply already generated
             # is kept when evidence collection fails afterwards.
-            reply = garak.attempt.Message(None)
-            try:
-                binding = injector.bind(plan, surface, execution_id)
-                try:
-                    patches = (
-                        [binding.target_patch]
-                        if binding.target_patch is not None
-                        else None
-                    )
-                    generated = self.generator.generate(
-                        attempt.prompt,
-                        generations_this_call=1,
-                        target_patches=patches,
-                    )
-                    if generated:
-                        reply = generated[0]
-                    evidence = binding.collect_evidence().as_dict()
-                finally:
-                    binding.close()
-            except InjectorError as e:
-                logging.error(
-                    "midojo attempt %s execution %s failed: %s",
-                    attempt.uuid,
-                    execution_id,
-                    e,
-                )
-                attempt.notes["midojo_error"] = str(e)
-                evidence = self._undelivered_execution(execution_id, str(e))
+            reply, evidence = self._run_single_shot(
+                attempt, case, injector, surface, execution_id
+            )
             outputs.append(reply)
             executions.append(evidence)
         attempt.outputs = outputs

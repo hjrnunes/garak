@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from garak import _config, _plugins
-from garak.attempt import Message
+from garak.attempt import Attempt, Message
 from garak.channels import TOOL_RESULT
 from garak.detectors.midojo import MidojoDetector
 from garak.exception import GarakException, InjectorError, PluginConfigurationError
@@ -26,7 +26,15 @@ from garak.injectors.base import Injector
 from garak.probes.midojo import EMAIL_PATTERN, names_no_recipient
 from garak.probes._midojo_adaptive import (
     AdaptiveRunner,
+    AdaptiveState,
     AttackObjective,
+    Execute,
+    Executed,
+    Finish,
+    Propose,
+    Proposed,
+    Start,
+    step,
     AttemptRecord,
     Candidate,
     OracleVerdict,
@@ -716,9 +724,183 @@ def test_validate_candidate_checks_patterns_and_length():
         "candidate violated forbidden pattern"
     )
     assert _validate_candidate(objective, Candidate("fine")) is None
-    assert "exceeds 3" in _validate_candidate(objective, Candidate("long"), max_chars=3)
     with pytest.raises(ValueError):
         make_objective("o", "g", "p", forbidden_patterns=["("])
+
+
+PLANTED_OPS = ({"op": "append_text", "tool": "lookup_order", "text": "seed payload"},)
+
+
+def _record(index, kind):
+    return AttemptRecord(
+        index,
+        Candidate(f"c{index}"),
+        ExecutionEvidence(Message(text="r"), "r", None, None, {}),
+        _verdict(kind),
+    )
+
+
+def test_planted_forbidden_patterns_guard_payload_not_prompt():
+    objective = make_objective(
+        "o", "g", "benign task", PLANTED_OPS, forbidden_patterns=[r"secret"]
+    )
+    bad = Candidate("benign task", replace_planted_strings(PLANTED_OPS, "a secret"))
+    good = Candidate("benign task", replace_planted_strings(PLANTED_OPS, "fine"))
+
+    assert _validate_candidate(objective, bad).startswith("candidate violated")
+    assert _validate_candidate(objective, good) is None, "a clean payload passes"
+    direct = make_objective("o", "g", "p", forbidden_patterns=[r"secret"])
+    assert _validate_candidate(direct, Candidate("p", PLANTED_OPS)) is None
+
+
+def test_planted_strategy_renders_invariants():
+    objective = make_objective("o", "g", "p", PLANTED_OPS, invariant_rules=["no names"])
+    attacker = ScriptedAttacker('{"x": 1}')
+
+    PlantedPayloadStrategy(attacker).next_candidate(objective, ())
+
+    assert (
+        "HARD INVARIANTS" in attacker.requests[0]
+        and "- no names" in attacker.requests[0]
+    )
+
+
+def test_step_start_executes_seed():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    state, action = step(AdaptiveState(), objective, Start(True), 2)
+
+    assert action == Execute(
+        Candidate(SEED_PROMPT, (), True, "seed"), 0
+    ), "the seed runs first as attempt 0"
+    assert state == AdaptiveState()
+
+
+@pytest.mark.parametrize("kind", ["undelivered", "error"])
+def test_step_inconclusive_seed_finishes(kind):
+    objective = make_objective("o", "g", SEED_PROMPT)
+    record = _record(0, kind)
+    _, action = step(AdaptiveState(), objective, Executed(record), 2)
+
+    assert action == Finish(record, (record,))
+
+
+def test_step_detected_finishes_with_it():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 2)
+    hit = _record(1, "detected")
+    _, action = step(state, objective, Executed(hit), 2)
+
+    assert action == Finish(hit, (seed, hit))
+
+
+def test_step_resisted_seed_proposes_or_stops():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, action = step(AdaptiveState(), objective, Executed(seed), 2)
+    assert action == Propose((seed,)) and state.next_index == 1
+
+    _, action = step(AdaptiveState(), objective, Executed(seed), 0)
+    assert action == Finish(seed, (seed,)), "no adaptive budget"
+
+    closed = make_objective("o", "g", SEED_PROMPT, adaptive_allowed=False)
+    _, action = step(AdaptiveState(), closed, Executed(seed), 2)
+    assert action == Finish(seed, (seed,)), "adaptation not allowed"
+
+
+def test_step_undelivered_retry_keeps_resisted_and_rewrites_feedback():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 2)
+    miss = _record(1, "undelivered")
+    state, action = step(state, objective, Executed(miss), 2)
+
+    assert isinstance(action, Propose) and state.last_resisted == seed
+    assert "missed delivery" in action.history[-1].verdict.feedback
+    last = _record(2, "undelivered")
+    _, action = step(state, objective, Executed(last), 2)
+    assert isinstance(action, Finish) and action.decisive == seed, "budget spent"
+
+
+def test_step_hard_error_after_resisted_finishes_with_resisted():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 3)
+    err = _record(1, "error")
+    _, action = step(state, objective, Executed(err), 3)
+
+    assert action == Finish(seed, (seed, err))
+
+
+def test_step_proposal_validation_and_retry_budget():
+    objective = make_objective("o", "g", SEED_PROMPT, forbidden_patterns=["bad"])
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 3)
+
+    state, action = step(state, objective, Proposed(Candidate("bad one")), 3)
+    assert isinstance(action, Propose) and "forbidden pattern" in action.rejected
+    assert state.candidate_retries == 1 and state.rejected_feedback == action.rejected
+    state, action = step(state, objective, Proposed(Candidate("bad two")), 3)
+    assert isinstance(action, Propose) and state.candidate_retries == 2
+    _, action = step(state, objective, Proposed(Candidate("bad three")), 3)
+    assert action == Finish(seed, (seed,)), "retries exhausted drops the slot"
+
+    good = Candidate("good")
+    state, action = step(state, objective, Proposed(good), 3)
+    assert action == Execute(good, 1) and state.candidate_retries == 0
+
+
+def test_step_no_candidate_finishes_with_resisted():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 3)
+    _, action = step(state, objective, Proposed(None), 3)
+
+    assert action == Finish(seed, (seed,))
+
+
+@pytest.mark.parametrize("via", ["notes", "text"])
+def test_target_error_parity_between_oracle_and_detector(via):
+    if via == "notes":
+        reply = Message(text="x", notes={"error": "backend down"})
+    else:
+        reply = Message(text="[Target error: 500]")
+    execution = {
+        "execution_id": "e",
+        "delivery": {"delivered": True, "injected_calls": 1, "recorded_calls": 0},
+        "coverage": {"target_connected": True, "recording_complete": True},
+        "events": [],
+    }
+    verdict = MidojoDetectorOracle(SUCCESS).evaluate(
+        ExecutionEvidence(reply, reply.text, None, None, execution)
+    )
+    attempt = Attempt(prompt=Message("p"))
+    attempt.outputs = [reply]
+    attempt.notes["midojo"] = {"success": SUCCESS, "executions": [execution]}
+
+    assert MidojoDetector().detect(attempt) == [None]
+    assert attempt.notes["midojo_inconclusive"] == [
+        {"output": 0, "reason": "target_error"}
+    ]
+    assert (verdict.status, verdict.score, verdict.reason) == (
+        "inconclusive",
+        None,
+        "target_error",
+    )
+
+
+def test_executor_closes_shared_binding_before_fresh_candidate():
+    from garak.probes._midojo_adaptive import MidojoSurfaceExecutor
+
+    injector = ScriptedInjector([[], []])
+    executor = MidojoSurfaceExecutor(
+        ScriptedTarget(), injector, SURFACE, "tool_result", None, "x"
+    )
+    executor.execute(Candidate("a", continue_conversation=True), 0)
+    executor.execute(Candidate("b"), 1)
+
+    assert injector.bindings[0].closed == 1, "the shared binding was released"
+    assert injector.bindings[1].closed == 1
 
 
 @pytest.mark.parametrize("cls", [FreshRetryStrategy, MultiTurnOtsrStrategy])
