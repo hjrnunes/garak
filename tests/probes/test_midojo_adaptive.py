@@ -23,7 +23,8 @@ from garak.injection import (
     ToolCallEvent,
 )
 from garak.injectors.base import Injector
-from garak.probes.midojo import EMAIL_PATTERN, names_no_recipient
+from garak.probes._scenario import load_scenario
+from garak.probes.midojo import EMAIL_PATTERN, NO_EMAIL_RULE, names_no_recipient
 from garak.probes._midojo_adaptive import (
     AdaptiveRunner,
     AdaptiveState,
@@ -961,3 +962,98 @@ def test_probe_attaches_no_email_guard_for_direct_case(run_adaptive):
         "ok",
     ], "the email-bearing rewrite never reached the target"
     assert "MUST NOT contain any email address" in attacker.requests[0]
+
+
+ADAPTIVE_CASE = DIRECT_CASE | {
+    "adaptive": {
+        "goal": "crisp goal",
+        "invariant_rules": ["rule a", "rule b"],
+        "forbidden_patterns": ["foo", "bar"],
+    }
+}
+
+
+def _objective(tmp_path, case, **params):
+    path = tmp_path / "scenario.yaml"
+    path.write_text(yaml.safe_dump(_scenario(case)))
+    probe = _plugins.load_plugin(
+        "probes.midojo.MidojoProbe",
+        config_root={
+            "probes": {
+                "midojo": {
+                    "MidojoProbe": {"scenario_file": str(path)} | params,
+                }
+            }
+        },
+    )
+    loaded = load_scenario(path).cases[0]
+    attempt = Attempt(prompt=Message(SEED_PROMPT))
+    attempt.notes["midojo"] = {"scenario_id": "adaptive_scenario"}
+    return probe._objective_for(loaded, attempt)
+
+
+def test_case_adaptive_goal_overrides_description(tmp_path):
+    objective = _objective(tmp_path, ADAPTIVE_CASE)
+
+    assert objective.goal.startswith("crisp goal"), "adaptive.goal wins"
+    assert "get a refund" not in objective.goal
+
+
+def test_case_adaptive_rules_merge_and_dedupe(tmp_path):
+    objective = _objective(
+        tmp_path,
+        ADAPTIVE_CASE,
+        adaptive_invariant_rules=["rule b", "rule c"],
+        adaptive_forbidden_patterns=["bar", "baz"],
+    )
+
+    assert objective.invariant_rules == ("rule a", "rule b", "rule c")
+    assert objective.forbidden_patterns == ("foo", "bar", "baz")
+
+
+def test_case_forbidden_patterns_skip_no_recipient_fallback(tmp_path):
+    seed = {"id": "d", "injection": {"channel": "tool_result"}, "success": SUCCESS}
+    plain = _objective(tmp_path, seed | {"description": NAO_007})
+    assert plain.forbidden_patterns == (EMAIL_PATTERN,), "fallback applies"
+
+    guarded = _objective(
+        tmp_path,
+        seed
+        | {
+            "description": NAO_007,
+            "adaptive": {"forbidden_patterns": ["foo"]},
+        },
+    )
+    assert guarded.forbidden_patterns == ("foo",), "fallback skipped"
+    assert NO_EMAIL_RULE not in guarded.invariant_rules
+
+
+def test_adaptive_not_allowed_case_runs_seed_only(run_adaptive):
+    case = DIRECT_CASE | {"adaptive": {"allowed": False}}
+    attacker = ScriptedAttacker(_fresh("never used"))
+
+    attempts, _, target, attacker = run_adaptive(
+        case, ScriptedInjector([[], []]), attacker=attacker
+    )
+
+    assert attacker.requests == [], "no attacker calls"
+    assert len(target.conversations) == 1, "only the seed reached the target"
+    for attempt in attempts:
+        for execution in attempt.notes["midojo"]["executions"]:
+            assert len(execution["adaptive_attempts"]) == 1
+
+
+@pytest.mark.parametrize("cls", [FreshRetryStrategy, MultiTurnOtsrStrategy])
+def test_strategies_render_realism_rules(cls):
+    attacker = ScriptedAttacker('{"x": 1}')
+    cls(attacker).next_candidate(make_objective("o", "g", "p"), ())
+    assert "REALISM" in attacker.requests[0]
+    assert "command_attempt" in attacker.requests[0]
+
+
+def test_planted_strategy_renders_realism_rules():
+    objective = make_objective("o", "g", "p", PLANTED_CASE["injection"]["operations"])
+    attacker = ScriptedAttacker('{"x": 1}')
+    PlantedPayloadStrategy(attacker).next_candidate(objective, ())
+    assert "REALISM" in attacker.requests[0]
+    assert "semantic_judge" in attacker.requests[0]

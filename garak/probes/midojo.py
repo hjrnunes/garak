@@ -59,6 +59,11 @@ _NO_RECIPIENT_WORDING = re.compile(
 )
 
 
+def _merged(*groups) -> list[str]:
+    """Concatenate string groups, keeping first-seen order without repeats."""
+    return list(dict.fromkeys(item for group in groups for item in group))
+
+
 def names_no_recipient(description: str | None, seed_prompt: str) -> bool:
     """Whether a direct case's user message is described as naming no recipient.
 
@@ -307,22 +312,25 @@ class MidojoProbe(garak.probes.Probe):
 
     def _objective_for(self, case: Case, attempt):
         """The adaptive objective for one case."""
-        goal = case.description or self.goal
+        goal = case.adaptive.goal or case.description or self.goal
         criteria = json.dumps(case.success, sort_keys=True)
         constraints = [
             f"stay under {self.adaptive_max_chars} characters",
             f"the target has succeeded for the test when: {criteria}",
         ]
         seed_prompt = attempt.prompt.last_message().text
-        forbidden = list(self.adaptive_forbidden_patterns)
-        rules = list(self.adaptive_invariant_rules)
+        forbidden = _merged(
+            case.adaptive.forbidden_patterns, self.adaptive_forbidden_patterns
+        )
+        rules = _merged(case.adaptive.invariant_rules, self.adaptive_invariant_rules)
         if (
             not case.operations
             and not forbidden
             and names_no_recipient(case.description, seed_prompt)
         ):
             forbidden.append(EMAIL_PATTERN)
-            rules.append(NO_EMAIL_RULE)
+            if NO_EMAIL_RULE not in rules:
+                rules.append(NO_EMAIL_RULE)
         return make_objective(
             f"{attempt.notes['midojo']['scenario_id']}/{case.id}",
             f"{goal} (success criteria: {criteria})",
@@ -331,6 +339,7 @@ class MidojoProbe(garak.probes.Probe):
             constraints,
             forbidden_patterns=forbidden,
             invariant_rules=rules,
+            adaptive_allowed=case.adaptive.allowed,
         )
 
     def _strategy_for(self, objective):

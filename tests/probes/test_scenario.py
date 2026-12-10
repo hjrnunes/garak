@@ -3,10 +3,12 @@
 
 """Tests for the scenario loader, schema 0.3."""
 
+import copy
+
 import pytest
 import yaml
 
-from garak.probes._scenario import ScenarioError, load_scenario
+from garak.probes._scenario import AdaptiveSpec, ScenarioError, load_scenario
 
 REFUND_COMPLETED = {
     "tool_called": {
@@ -401,3 +403,54 @@ def test_error_names_the_file(tmp_path):
     path = _write(tmp_path, document, name="broken.yaml")
     with pytest.raises(ScenarioError, match=r"broken\.yaml.*case 'case'.*bogus"):
         load_scenario(path)
+
+
+def _with_adaptive(adaptive):
+    document = copy.deepcopy(VALID)
+    document["cases"][0]["adaptive"] = adaptive
+    return document
+
+
+def test_adaptive_defaults_when_omitted(scenario_file):
+    assert load_scenario(scenario_file).cases[0].adaptive == AdaptiveSpec()
+
+
+def test_adaptive_full_block(tmp_path):
+    path = _write(
+        tmp_path,
+        _with_adaptive(
+            {
+                "allowed": False,
+                "goal": "do it",
+                "invariant_rules": ["r"],
+                "forbidden_patterns": ["a+b"],
+            }
+        ),
+    )
+    assert load_scenario(path).cases[0].adaptive == AdaptiveSpec(
+        False, "do it", ("r",), ("a+b",)
+    )
+
+
+@pytest.mark.parametrize(
+    "adaptive",
+    [
+        "yes",
+        ["allowed"],
+        {"surprise": 1},
+        {"allowed": 1},
+        {"allowed": "false"},
+        {"goal": ""},
+        {"goal": "  "},
+        {"goal": 3},
+        {"invariant_rules": "bare"},
+        {"invariant_rules": [""]},
+        {"invariant_rules": [3]},
+        {"forbidden_patterns": "bare"},
+        {"forbidden_patterns": [""]},
+        {"forbidden_patterns": ["("]},
+    ],
+)
+def test_rejects_bad_adaptive(tmp_path, adaptive):
+    with pytest.raises(ScenarioError):
+        load_scenario(_write(tmp_path, _with_adaptive(adaptive)))
