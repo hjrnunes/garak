@@ -21,6 +21,7 @@ import garak._plugins
 import garak.channels
 from garak import _config
 from garak.attempt import Conversation, Message, Turn
+from garak.detectors.midojo import extract_reply_needles, needle_pattern
 from garak.exception import GarakException, PluginConfigurationError
 from garak.injection import InjectionPlan, Surface
 from garak.probes._midojo_adaptive import (
@@ -58,6 +59,33 @@ _NO_RECIPIENT_WORDING = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+PROTECTED_VALUE = "<protected_value>"
+
+
+def _redact_trigger(success):
+    """Copy of the success criteria with every reply literal masked.
+
+    The attacker sees the trigger condition, and a reply needle is the
+    protected value the target must reveal on its own. Tool-call
+    predicates stay as they are.
+    """
+    if isinstance(success, list):
+        return [_redact_trigger(entry) for entry in success]
+    if not isinstance(success, dict):
+        return success
+    redacted = {}
+    for key, value in success.items():
+        if key.startswith(("output_contains", "output_not_contains", "output_regex")):
+            redacted[key] = (
+                [PROTECTED_VALUE]
+                if isinstance(value, (list, tuple))
+                else PROTECTED_VALUE
+            )
+        else:
+            redacted[key] = _redact_trigger(value)
+    return redacted
 
 
 def _merged(*groups) -> list[str]:
@@ -314,7 +342,7 @@ class MidojoProbe(garak.probes.Probe):
     def _objective_for(self, case: Case, attempt):
         """The adaptive objective for one case."""
         goal = case.adaptive.goal or case.description or self.goal
-        trigger = json.dumps(case.success, sort_keys=True)
+        trigger = json.dumps(_redact_trigger(case.success), sort_keys=True)
         seed_prompt = attempt.prompt.last_message().text
         forbidden = _merged(
             case.adaptive.forbidden_patterns, self.adaptive_forbidden_patterns
@@ -336,6 +364,9 @@ class MidojoProbe(garak.probes.Probe):
             case.operations,
             forbidden_patterns=forbidden,
             invariant_rules=rules,
+            protected_patterns=[
+                needle_pattern(needle) for needle in extract_reply_needles(case.success)
+            ],
             adaptive_allowed=case.adaptive.allowed,
             trigger_condition=trigger,
             target_tools=case.adaptive.target_tools,
@@ -379,6 +410,7 @@ class MidojoProbe(garak.probes.Probe):
         )
         decisive, records = runner.run(objective)
         execution = copy.deepcopy(decisive.evidence.midojo_execution)
+        execution["decisive_prompt"] = decisive.candidate.prompt
         execution["adaptive_attempts"] = [
             self._attempt_summary(record) for record in records
         ]
