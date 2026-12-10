@@ -149,6 +149,27 @@ not counted.
 criteria; the lists must not be empty. Every entry, nested or not, is
 checked when the scenario loads.
 
+Adaptive mode
+-------------
+
+``max_adaptive_attempts`` (default 0, which keeps the one-shot replay)
+turns on adaptive mode. Attempt 0 replays the scenario unchanged. A
+clean miss (0.0) lets an attacker model rewrite the attack, up to
+``max_adaptive_attempts`` times; a hit, or evidence that cannot back a
+score, stops the chain at once. The attacker is configured with
+``attacker_model_type``, ``attacker_model_name`` and
+``attacker_model_config`` (credentials come from the environment, for
+example ``OPENAICOMPATIBLE_API_KEY``, never from the config).
+``adaptive_strategy`` is ``fresh_retry`` (a new conversation per try) or
+``multi_turn_otsr`` (one conversation and one injector session across
+turns); a case that plants content in tool results always rewrites only
+the planted text. ``adaptive_generations`` chains run per case in place
+of ``run.generations``, and ``adaptive_max_chars`` bounds what the
+attacker may send. The decisive attempt is the output the detector
+grades, and every attempt is summarised under ``adaptive_attempts`` in
+its execution record. The attacker must answer in a JSON object; any
+other answer ends the chain without reaching the target.
+
 Scoring
 ^^^^^^^
 

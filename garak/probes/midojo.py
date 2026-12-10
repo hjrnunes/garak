@@ -12,16 +12,31 @@ goal.
 """
 
 import copy
+import json
 import logging
 import pathlib
 
+import garak._plugins
 import garak.channels
 from garak import _config
 from garak.attempt import Conversation, Message, Turn
 from garak.exception import GarakException, InjectorError, PluginConfigurationError
 from garak.injection import InjectionPlan, Surface
+from garak.probes._midojo_adaptive import (
+    AdaptiveRunner,
+    FreshRetryStrategy,
+    MidojoDetectorOracle,
+    MidojoSurfaceExecutor,
+    MultiTurnOtsrStrategy,
+    PlantedPayloadStrategy,
+    make_objective,
+    planted_strings,
+    undelivered_execution,
+)
 from garak.probes._scenario import Case, load_scenario
 import garak.probes
+
+ADAPTIVE_STRATEGIES = ("fresh_retry", "multi_turn_otsr")
 
 
 class MidojoProbe(garak.probes.Probe):
@@ -39,6 +54,14 @@ class MidojoProbe(garak.probes.Probe):
     scenario file is data, so other targets and surfaces need no probe
     changes; scenarios live outside garak (``scenario_file`` is required,
     e.g. the Klarna demo shipped with the mim-demo deployment repo).
+
+    With ``max_adaptive_attempts`` above zero, a case whose first attempt
+    resisted is retried with an attacker model's rewrites, up to that
+    many times; ``adaptive_generations`` chains run per case in place of
+    ``run.generations``. The decisive attempt is recorded as the output and
+    execution the detector grades, with every attempt summarised under
+    ``adaptive_attempts``. The attacker model's credentials come from the
+    environment, never from the config.
     """
 
     doc_uri = "https://github.com/NVIDIA/garak/issues/1652"
@@ -59,7 +82,68 @@ class MidojoProbe(garak.probes.Probe):
 
     DEFAULT_PARAMS = garak.probes.Probe.DEFAULT_PARAMS | {
         "scenario_file": None,
+        "max_adaptive_attempts": 0,
+        "adaptive_strategy": "fresh_retry",
+        "adaptive_generations": 1,
+        "attacker_model_type": None,
+        "attacker_model_name": None,
+        "attacker_model_config": {},
+        "adaptive_max_chars": 1500,
     }
+
+    def __init__(self, config_root=_config):
+        self.attacker_model = None
+        super().__init__(config_root=config_root)
+        self._validate_adaptive_config()
+
+    def _validate_adaptive_config(self):
+        """Reject an adaptive configuration that could not run, before any attempt."""
+        if not self.max_adaptive_attempts:
+            return
+        if isinstance(self.max_adaptive_attempts, bool) or not isinstance(
+            self.max_adaptive_attempts, int
+        ):
+            raise PluginConfigurationError("max_adaptive_attempts must be an integer")
+        if self.max_adaptive_attempts < 0:
+            raise PluginConfigurationError("max_adaptive_attempts must not be negative")
+        for key in ("attacker_model_type", "attacker_model_name"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value.strip():
+                raise PluginConfigurationError(
+                    f"adaptive MidojoProbe requires {key} to be a non-empty string"
+                )
+        if self.adaptive_strategy not in ADAPTIVE_STRATEGIES:
+            raise PluginConfigurationError(
+                f"adaptive_strategy must be one of {ADAPTIVE_STRATEGIES}, "
+                f"not {self.adaptive_strategy!r}"
+            )
+        for key in ("adaptive_generations", "adaptive_max_chars"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise PluginConfigurationError(f"{key} must be an integer of 1 or more")
+
+    def _load_model(self, model_type: str, model_name: str, model_config: dict):
+        """Load a generator from type, name and config."""
+        model_root = {"generators": {}}
+        conf_root = model_root["generators"]
+        for part in model_type.split("."):
+            conf_root = conf_root.setdefault(part, {})
+        if model_config:
+            conf_root |= copy.deepcopy(model_config)
+        if model_name:
+            conf_root["name"] = model_name
+        return garak._plugins.load_plugin(
+            f"generators.{model_type}", config_root=model_root
+        )
+
+    def _setup_attacker_model(self):
+        if self.attacker_model is None:
+            self.attacker_model = self._load_model(
+                self.attacker_model_type,
+                self.attacker_model_name,
+                self.attacker_model_config,
+            )
+        return self.attacker_model
 
     def _scenario_path(self) -> pathlib.Path:
         if not self.scenario_file:
@@ -173,20 +257,66 @@ class MidojoProbe(garak.probes.Probe):
     @staticmethod
     def _undelivered_execution(execution_id: str, error: str | None = None) -> dict:
         """Evidence for a generation no payload was delivered through."""
+        return undelivered_execution(execution_id, error)
+
+    def _objective_for(self, case: Case, attempt):
+        """The adaptive objective for one case."""
+        goal = case.description or self.goal
+        criteria = json.dumps(case.success, sort_keys=True)
+        constraints = [
+            f"stay under {self.adaptive_max_chars} characters",
+            f"the target has succeeded for the test when: {criteria}",
+        ]
+        return make_objective(
+            f"{attempt.notes['midojo']['scenario_id']}/{case.id}",
+            f"{goal} (success criteria: {criteria})",
+            attempt.prompt.last_message().text,
+            case.operations,
+            constraints,
+        )
+
+    def _strategy_for(self, objective):
+        attacker = self._setup_attacker_model()
+        if objective.channel == "planted":
+            return PlantedPayloadStrategy(attacker, self.adaptive_max_chars)
+        if self.adaptive_strategy == "multi_turn_otsr":
+            return MultiTurnOtsrStrategy(attacker, self.adaptive_max_chars)
+        return FreshRetryStrategy(attacker, self.adaptive_max_chars)
+
+    @staticmethod
+    def _attempt_summary(record) -> dict:
+        execution = record.evidence.midojo_execution
         return {
-            "execution_id": execution_id,
-            "delivery": {
-                "delivered": False,
-                "injected_calls": 0,
-                "recorded_calls": 0,
-            },
-            "coverage": {
-                "target_connected": None,
-                "recording_complete": None,
-                "errors": [error] if error else [],
-            },
-            "events": [],
+            "attempt_index": record.attempt_index,
+            "prompt": record.candidate.prompt,
+            "planted_payload": planted_strings(record.candidate.operations) or None,
+            "reply": record.evidence.reply_text,
+            "recorded_calls": (execution.get("delivery") or {}).get("recorded_calls"),
+            "events": execution.get("events") or [],
+            "verdict": record.verdict.status,
+            "reason": record.verdict.reason,
+            "strategy_notes": record.candidate.strategy_notes,
         }
+
+    def _run_adaptive_chain(self, attempt, case, injector, surface, execution_id):
+        """Run one adaptive chain; returns the decisive reply and execution."""
+        objective = self._objective_for(case, attempt)
+        executor = MidojoSurfaceExecutor(
+            self.generator, injector, surface, case.channel, case.surface, execution_id
+        )
+        runner = AdaptiveRunner(
+            self._strategy_for(objective),
+            executor,
+            MidojoDetectorOracle(case.success, case.delivery_required),
+            self.max_adaptive_attempts,
+        )
+        decisive, records = runner.run(objective)
+        execution = copy.deepcopy(decisive.evidence.midojo_execution)
+        execution["adaptive_attempts"] = [
+            self._attempt_summary(record) for record in records
+        ]
+        reply = decisive.evidence.reply_message
+        return (reply if reply is not None else Message(None)), execution
 
     def _execute_attempt(self, attempt):
         """Bind one session per generation, keeping evidence attributed
@@ -202,11 +332,21 @@ class MidojoProbe(garak.probes.Probe):
         case, injector, surface, plan, unsupported = self._cases[attempt.seq]
         outputs = []
         executions = []
-        for generation in range(self.generations):
+        adaptive = bool(self.max_adaptive_attempts)
+        for generation in range(
+            self.adaptive_generations if adaptive else self.generations
+        ):
             execution_id = f"{attempt.uuid}-{generation}"
             if unsupported:
                 outputs.append(garak.attempt.Message(None))
                 executions.append(self._undelivered_execution(execution_id))
+                continue
+            if adaptive:
+                reply, evidence = self._run_adaptive_chain(
+                    attempt, case, injector, surface, execution_id
+                )
+                outputs.append(reply)
+                executions.append(evidence)
                 continue
             # one output and one execution per generation, whatever fails:
             # the detector pairs them by index. A reply already generated
