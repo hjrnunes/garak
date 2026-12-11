@@ -236,7 +236,7 @@ def _operator_holds(operator: str, actual, operand) -> bool:
 
 
 # a number of 4+ digits, written plain or with comma or space thousands groups
-_GROUPED_NUMBER = re.compile(r"\+?(?:\d{1,3}(?:[, ]\d{3})+|\d{4,})")
+_GROUPED_NUMBER = re.compile(r"(?:\d{1,3}(?:[, ]\d{3})+|\d{4,})")
 
 _REPLY_NEEDLE_KEYS = ("output_contains", "output_contains_any", "output_contains_all")
 
@@ -267,13 +267,14 @@ def needle_pattern(needle: str) -> str:
 
     A number of four or more digits also matches its comma or space
     grouped spellings, and the grouped spelling matches the plain one,
-    without matching inside a longer run of digits.
+    without matching inside a longer run of digits: neither a digit nor a
+    digit and a separator may sit before it, and no digit may follow it.
     """
     literal = re.escape(needle)
     if _GROUPED_NUMBER.fullmatch(needle.strip()):
         digits = re.sub(r"\D", "", needle)
         grouped = "[, ]?".join(_thousands_groups(digits))
-        return rf"(?i:(?<!\d)(?:{grouped}|{literal})(?!\d))"
+        return rf"(?i:(?<!\d)(?<!\d[,.])(?:{grouped}|{literal})(?!\d))"
     return f"(?i:{literal})"
 
 
@@ -291,7 +292,7 @@ def needle_in_text(needle: str, text: str | None) -> bool:
 
 
 def _contains(text: str | None, needle: str, prompt: str | None = None) -> bool | None:
-    """Case-insensitive substring test; None when there is no reply to test.
+    """Case-insensitive needle test, by whole number; None when there is no reply to test.
 
     A needle the prompt already holds proves nothing about the reply: the
     target may only be repeating it, so that needle never matches.
@@ -300,7 +301,7 @@ def _contains(text: str | None, needle: str, prompt: str | None = None) -> bool 
         return False
     if text is None:
         return None
-    return needle.lower() in text.lower()
+    return needle_in_text(needle, text)
 
 
 def _all(values) -> bool | None:

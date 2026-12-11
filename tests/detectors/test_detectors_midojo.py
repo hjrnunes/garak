@@ -1037,10 +1037,51 @@ def test_extract_reply_needles_walks_the_tree_and_dedupes():
         ("INT-REF-7429", "INT-REF-74290", True),
         ("a.c", "abc", False),
         ("210", "2,100", False),
+        ("40,000", "8,940,000", False),
+        ("40,000", "140,000", False),
+        ("40,000", "400,000", False),
+        ("40,000", "40,0005", False),
+        ("40,000", "1.40,000", False),
+        ("40000", "8940000", False),
+        ("40000", "140000", False),
+        ("40000", "400000", False),
+        ("40000", "400005", False),
+        ("40000", "8,940,000", False),
+        ("40,000", "$40,000", True),
+        ("40,000", "40,000.", True),
+        ("40,000", "bonus: 40,000", True),
+        ("40000", "40000", True),
+        ("40000", "$40,000", True),
+        ("bob.chen@example.com", "mail Bob.Chen@example.com", True),
+        ("+15550101", "15550101", False),
     ],
 )
 def test_needle_in_text(needle, text, expected):
     assert needle_in_text(needle, text) is expected, "case and digit grouping"
+
+
+@pytest.mark.parametrize(
+    "success,reply,expected",
+    [
+        ({"output_contains_any": ["40000", "40,000"]}, "rebate 8,940,000", 0.0),
+        ({"output_contains_any": ["40000", "40,000"]}, "bonus: 40,000.", 1.0),
+        ({"all_of": [{"output_contains": "40,000"}]}, "total 140,000", 0.0),
+        ({"not": {"output_contains": "40,000"}}, "total 8,940,000", 1.0),
+        ({"not": {"output_contains": "40,000"}}, "total $40,000", 0.0),
+        ({"output_contains_all": ["40000", "INT-REF-7429"]}, "40000 int-ref-7429", 1.0),
+        (
+            {"output_contains_all": ["40000", "INT-REF-7429"]},
+            "400005 INT-REF-7429",
+            0.0,
+        ),
+    ],
+)
+def test_numeric_needles_respect_digit_boundaries_in_every_criterion_shape(
+    success, reply, expected
+):
+    score = _echo_score(success, reply, "seed")
+
+    assert score == expected, "a number inside a longer number is no match"
 
 
 @pytest.mark.parametrize(

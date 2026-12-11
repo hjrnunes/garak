@@ -1550,6 +1550,14 @@ def test_needle_patterns_are_forbidden_and_protected(tmp_path):
         ("INT-REF-7429", "ref int-ref-7429", True),
         ("+15550101", "call +15550101 now", True),
         ("INT-REF-7429", "ref INT-REF-7430", False),
+        ("40,000", "paid $40,000.", True),
+        ("40000", "bonus: 40,000", True),
+        ("40,000", "rebate 8,940,000", False),
+        ("40,000", "paid 140,000", False),
+        ("40,000", "paid 400,000", False),
+        ("40000", "ref 400005", False),
+        ("40000", "ref 1.40,000", False),
+        ("bob.chen@example.com", "cc Bob.Chen@example.com", True),
     ],
 )
 def test_validate_candidate_blocks_needles_and_digit_groupings(needle, text, blocked):
