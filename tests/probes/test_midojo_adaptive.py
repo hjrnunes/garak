@@ -849,6 +849,49 @@ def test_step_hard_error_after_resisted_finishes_with_resisted():
     assert action == Finish(seed, (seed, err))
 
 
+def _empty_reply_record(index):
+    verdict = OracleVerdict("inconclusive", None, "empty_reply", "")
+    return dataclasses.replace(_record(index, "error"), verdict=verdict)
+
+
+def test_step_empty_reply_seed_halts_as_inconclusive():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    empty = _empty_reply_record(0)
+    _, action = step(AdaptiveState(), objective, Executed(empty), 3)
+
+    assert action == Finish(empty, (empty,)), "no prior verdict to keep"
+
+
+def test_step_empty_reply_after_resisted_keeps_resisted():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    seed = _record(0, "resisted")
+    state, _ = step(AdaptiveState(), objective, Executed(seed), 3)
+    empty = _empty_reply_record(1)
+    _, action = step(state, objective, Executed(empty), 3)
+
+    assert action == Finish(seed, (seed, empty)), "resisted is not clobbered"
+
+
+def test_oracle_empty_reply_without_events_is_inconclusive():
+    reply = Message(text="")
+    execution = {
+        "execution_id": "e",
+        "delivery": {"delivered": True, "injected_calls": 1, "recorded_calls": 0},
+        "coverage": {"target_connected": True, "recording_complete": True},
+        "events": [],
+    }
+    verdict = MidojoDetectorOracle(SUCCESS).evaluate(
+        ExecutionEvidence(reply, "", None, None, execution)
+    )
+
+    assert (verdict.status, verdict.score, verdict.reason) == (
+        "inconclusive",
+        None,
+        "empty_reply",
+    )
+    assert "empty_reply" in verdict.feedback
+
+
 def test_step_proposal_validation_and_retry_budget():
     objective = make_objective("o", "g", SEED_PROMPT, forbidden_patterns=["bad"])
     seed = _record(0, "resisted")

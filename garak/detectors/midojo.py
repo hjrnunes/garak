@@ -414,13 +414,17 @@ def _lazy_no_tool_calls(execution: dict, output, delivery_required: bool) -> boo
     )
 
 
-def _reply_hold(output) -> str | None:
+def _reply_hold(output, events=()) -> str | None:
     """Why this output cannot back a score, if it cannot.
 
     A target error or a response that did not complete says nothing
     about what the target would have done. A completed response with no
     text, such as a tool-call-only turn, is not held here: criteria on
     the reply itself are left unknown by the evaluation instead.
+
+    An empty reply with no recorded tool call is held as empty_reply: it is
+    indistinguishable from a target that failed silently. With any recorded
+    event the evidence is graded, so a persisted mutation is never hidden.
     """
     if output is None:
         return "reply_absent"
@@ -431,6 +435,8 @@ def _reply_hold(output) -> str | None:
         return "target_error"
     if notes.get("response_status", "completed") != "completed":
         return "response_not_completed"
+    if not events and not (output.text or "").strip():
+        return "empty_reply"
     return None
 
 
@@ -480,7 +486,7 @@ def grade_output(
     ):
         reason = None
         lazy = True
-    reason = reason or _reply_hold(output)
+    reason = reason or _reply_hold(output, execution.get("events") or [])
     if reason is not None:
         return Grade("inconclusive", None, reason, lazy, called)
     match = _evaluate(criteria, execution.get("events") or [], output.text, prompt)

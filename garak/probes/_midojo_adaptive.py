@@ -46,7 +46,7 @@ MAX_FEEDBACK_CALLS = 5
 MAX_FEEDBACK_ARG_CHARS = 60
 MAX_FEEDBACK_ERR_CHARS = 80
 REASON_PAYLOAD_NOT_DELIVERED = "payload_not_delivered"
-_REPLY_HOLDS = frozenset({"reply_absent", "response_not_completed"})
+_REPLY_HOLDS = frozenset({"reply_absent", "response_not_completed", "empty_reply"})
 
 # operation fields that hold text a planted payload can occupy
 _PAYLOAD_FIELDS = {
