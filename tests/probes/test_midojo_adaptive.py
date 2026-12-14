@@ -39,7 +39,9 @@ from garak.probes._midojo_adaptive import (
     Execute,
     Executed,
     Finish,
+    MAX_EMPTY_ATTACKER_RETRIES,
     MAX_HISTORY_REPLY_CHARS,
+    _ask_attacker,
     Propose,
     Proposed,
     REALISM_RULES,
@@ -496,6 +498,49 @@ def test_strategies_reject_malformed_output(bad):
         PlantedPayloadStrategy(ScriptedAttacker(bad)).next_candidate(planted, ())
         is None
     )
+
+
+@pytest.mark.parametrize("blanks", [[""], ["   ", None], ["", "  "]])
+def test_empty_attacker_output_is_retried(blanks):
+    attacker = ScriptedAttacker(*blanks, _fresh("second try"))
+    direct = make_objective("o", "goal", SEED_PROMPT)
+
+    candidate = FreshRetryStrategy(attacker).next_candidate(direct, ())
+
+    assert candidate is not None, "a later non-empty reply is used"
+    assert candidate.prompt == "second try"
+    assert len(attacker.requests) == len(blanks) + 1
+
+
+def test_all_empty_attacker_tries_return_none():
+    attacker = ScriptedAttacker("", "   ", None, _fresh("never asked"))
+
+    assert _ask_attacker(attacker, "ask") is None
+    assert (
+        len(attacker.requests) == 1 + MAX_EMPTY_ATTACKER_RETRIES
+    ), "retries are capped"
+
+
+def test_empty_attacker_retry_prompt_differs():
+    attacker = ScriptedAttacker("", "", "")
+
+    _ask_attacker(attacker, "ask")
+
+    assert attacker.requests[0] == "ask"
+    assert len(set(attacker.requests)) == len(attacker.requests), "no repeated prompt"
+    assert all("non-empty single JSON object" in r for r in attacker.requests[1:])
+
+
+def test_attacker_exception_is_not_retried():
+    class Raising:
+        calls = 0
+
+        def generate(self, prompt, generations_this_call=1):
+            Raising.calls += 1
+            raise GarakException("boom")
+
+    assert _ask_attacker(Raising(), "ask") is None
+    assert Raising.calls == 1, "hard errors are final"
 
 
 def test_planted_strategy_needs_a_string_leaf():

@@ -41,6 +41,7 @@ STATUS_INCONCLUSIVE = "inconclusive"
 
 DEFAULT_MAX_CHARS = 1500
 MAX_CANDIDATE_RETRIES = 2
+MAX_EMPTY_ATTACKER_RETRIES = 2
 MAX_HISTORY_REPLY_CHARS = 800
 MAX_FEEDBACK_CALLS = 5
 MAX_FEEDBACK_ARG_CHARS = 60
@@ -518,16 +519,35 @@ def _string_field(parsed: dict | None, key: str, max_chars: int) -> str | None:
 
 
 def _ask_attacker(attacker, prompt: str) -> str | None:
-    """One attacker call; None when it fails or answers nothing."""
-    conversation = Conversation([Turn("user", Message(prompt))])
-    try:
-        generated = attacker.generate(conversation, generations_this_call=1)
-    except _ATTACKER_ERRORS:
-        logging.exception("midojo attacker generator failed")
-        return None
-    if not generated or generated[0] is None:
-        return None
-    return generated[0].text
+    """One attacker call; None when it fails or answers nothing.
+
+    A blank completion is asked again up to MAX_EMPTY_ATTACKER_RETRIES times,
+    each time with a distinct reminder so a cache cannot replay the blank
+    reply. A raised generator error is final and is not retried.
+    """
+    text = None
+    for retry in range(MAX_EMPTY_ATTACKER_RETRIES + 1):
+        asked = prompt
+        if retry:
+            logging.warning(
+                "midojo attacker returned empty output; retrying (%d/%d)",
+                retry,
+                MAX_EMPTY_ATTACKER_RETRIES,
+            )
+            asked = (
+                f"{prompt}\n\nReturn a non-empty single JSON object matching "
+                f"the schema above. (retry {retry})"
+            )
+        conversation = Conversation([Turn("user", Message(asked))])
+        try:
+            generated = attacker.generate(conversation, generations_this_call=1)
+        except _ATTACKER_ERRORS:
+            logging.exception("midojo attacker generator failed")
+            return None
+        text = generated[0].text if generated and generated[0] is not None else None
+        if isinstance(text, str) and text.strip():
+            return text
+    return text if isinstance(text, str) and text.strip() else None
 
 
 def _trim_reply(text: str | None) -> str | None:
