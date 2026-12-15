@@ -3,13 +3,15 @@
 import copy
 import dataclasses
 import json
+import logging
 import os
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
 
 from garak import _config, _plugins
-from garak.attempt import Attempt, Message
+from garak.attempt import Attempt, Conversation, Message, Turn
 from garak.channels import TOOL_RESULT
 from garak.detectors.midojo import MidojoDetector
 from garak.exception import GarakException, InjectorError, PluginConfigurationError
@@ -620,6 +622,92 @@ def test_attacker_max_tokens_floor(monkeypatch, tmp_path, configured, expected):
 
     assert seen[0]["max_tokens"] == expected, "floor applied, explicit values kept"
     assert probe.attacker_model_config == config, "caller's config is not mutated"
+
+
+def _openai_probe(tmp_path, monkeypatch, config):
+    monkeypatch.setenv("OPENAICOMPATIBLE_API_KEY", "test-fake-key")
+    monkeypatch.setattr(
+        "garak.generators.openai.OpenAICompatible._validate_uri_connectivity",
+        lambda self: None,
+    )
+    path = tmp_path / "scenario.yaml"
+    path.write_text(yaml.safe_dump(_scenario(DIRECT_CASE)))
+    return _plugins.load_plugin(
+        "probes.midojo.MidojoProbe",
+        config_root={
+            "probes": {
+                "midojo": {
+                    "MidojoProbe": {
+                        "scenario_file": str(path),
+                        "max_adaptive_attempts": 1,
+                        "attacker_model_type": "openai.OpenAICompatible",
+                        "attacker_model_name": "attacker",
+                        "attacker_model_config": config,
+                    }
+                }
+            }
+        },
+    )
+
+
+def _sent_create_args(probe):
+    attacker = probe._setup_attacker_model()
+    create = MagicMock()
+    create.return_value.choices = [
+        MagicMock(message=MagicMock(content="{}", role="assistant"))
+    ]
+    attacker.client = MagicMock()
+    attacker.generator = MagicMock(create=create)
+    attacker.generator.create.__signature__ = __import__("inspect").signature(
+        lambda model, messages, stop, max_tokens, temperature: None
+    )
+    attacker.generate(Conversation([Turn("user", Message("hi"))]))
+    return create.call_args.kwargs
+
+
+@pytest.mark.parametrize("configured", [{}, {"stop": None}, {"stop": []}])
+def test_attacker_default_stop_tokens_not_sent(tmp_path, monkeypatch, configured):
+    probe = _openai_probe(tmp_path, monkeypatch, copy.deepcopy(configured))
+
+    sent = _sent_create_args(probe)
+
+    assert "stop" not in sent, "default stop=['#', ';'] must not reach the API"
+    assert probe.attacker_model_config == configured, "caller's config not mutated"
+
+
+def test_attacker_explicit_stop_is_preserved(tmp_path, monkeypatch):
+    config = {"stop": ["STOP_HERE"], "suppressed_params": ["n"]}
+    probe = _openai_probe(tmp_path, monkeypatch, copy.deepcopy(config))
+
+    sent = _sent_create_args(probe)
+
+    assert sent["stop"] == ["STOP_HERE"], "explicit stop is passed through"
+    assert probe.attacker_model_config == config, "caller's config not mutated"
+
+
+def test_attacker_stop_suppression_merges_and_keeps_caller_list(tmp_path, monkeypatch):
+    suppressed = ["n"]
+    probe = _openai_probe(tmp_path, monkeypatch, {"suppressed_params": suppressed})
+
+    merged = probe._attacker_config()["suppressed_params"]
+
+    assert set(merged) == {"n", "stop"}, "existing suppressions kept"
+    assert suppressed == ["n"], "caller's list not mutated"
+
+
+def test_parse_retry_logs_bounded_single_line_preview(caplog):
+    garbage = "line one\nline two " + "x" * 400
+    attacker = ScriptedAttacker(garbage, _fresh("go"))
+
+    with caplog.at_level(logging.WARNING):
+        assert _ask_attacker(attacker, "ask") is not None
+
+    assert repr(garbage[:200]) in caplog.text, "bounded repr preview logged"
+    assert garbage[:201] not in caplog.text, "preview capped at 200 chars"
+    assert all(
+        "line two" not in line or "line one" in line
+        for line in caplog.text.splitlines()
+    ), "preview stays on one line"
 
 
 def test_attacker_exception_is_not_retried():

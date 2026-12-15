@@ -42,6 +42,7 @@ STATUS_INCONCLUSIVE = "inconclusive"
 DEFAULT_MAX_CHARS = 1500
 MAX_CANDIDATE_RETRIES = 2
 MAX_EMPTY_ATTACKER_RETRIES = 2
+ATTACKER_LOG_PREVIEW_CHARS = 200
 ATTACKER_CONCISE_NUDGE = (
     "\n\nReturn ONLY a complete, concise JSON object matching the schema above."
 )
@@ -564,6 +565,10 @@ def _ask_attacker(attacker, prompt: str, stats: dict | None = None) -> str | Non
         if not blank and _extract_json_object(text) is not None:
             return text
         if retry < MAX_EMPTY_ATTACKER_RETRIES:
+            logging.warning(
+                "midojo attacker reply was not usable JSON: %r",
+                (text or "")[:ATTACKER_LOG_PREVIEW_CHARS],
+            )
             key = "attacker_empty_retries" if blank else "attacker_parse_retries"
             stats[key] += 1
     stats["attacker_parse_failures"] += 1

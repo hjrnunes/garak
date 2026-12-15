@@ -230,6 +230,14 @@ class MidojoProbe(garak.probes.Probe):
             or max_tokens < ATTACKER_MIN_MAX_TOKENS
         ):
             config["max_tokens"] = ATTACKER_DEFAULT_MAX_TOKENS
+        if not config.get("stop"):
+            # OpenAICompatible defaults stop to ["#", ";"], which cuts a JSON
+            # reply off at the first "#" or ";" (e.g. "ticket #12").
+            config["stop"] = None
+            suppressed = config.get("suppressed_params") or ()
+            if isinstance(suppressed, str):
+                suppressed = (suppressed,)
+            config["suppressed_params"] = set(suppressed) | {"stop"}
         return config
 
     def _setup_attacker_model(self):
