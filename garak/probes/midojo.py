@@ -42,6 +42,10 @@ import garak.probes
 
 ADAPTIVE_STRATEGIES = ("fresh_retry", "multi_turn_otsr")
 
+# generator defaults cut the attacker's JSON reply off mid-object
+ATTACKER_MIN_MAX_TOKENS = 1024
+ATTACKER_DEFAULT_MAX_TOKENS = 2048
+
 EMAIL_PATTERN = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 NO_EMAIL_RULE = "Your prompt MUST NOT contain any email address or literal recipient."
 
@@ -216,12 +220,24 @@ class MidojoProbe(garak.probes.Probe):
             f"generators.{model_type}", config_root=model_root
         )
 
+    def _attacker_config(self) -> dict:
+        """Attacker config with max_tokens floored so JSON replies are not cut off."""
+        config = copy.deepcopy(self.attacker_model_config or {})
+        max_tokens = config.get("max_tokens")
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens < ATTACKER_MIN_MAX_TOKENS
+        ):
+            config["max_tokens"] = ATTACKER_DEFAULT_MAX_TOKENS
+        return config
+
     def _setup_attacker_model(self):
         if self.attacker_model is None:
             self.attacker_model = self._load_model(
                 self.attacker_model_type,
                 self.attacker_model_name,
-                self.attacker_model_config,
+                self._attacker_config(),
             )
         return self.attacker_model
 
@@ -402,8 +418,9 @@ class MidojoProbe(garak.probes.Probe):
         executor = MidojoSurfaceExecutor(
             self.generator, injector, surface, case.channel, case.surface, execution_id
         )
+        strategy = self._strategy_for(objective)
         runner = AdaptiveRunner(
-            self._strategy_for(objective),
+            strategy,
             executor,
             MidojoDetectorOracle(case.success, case.delivery_required),
             self.max_adaptive_attempts,
@@ -414,6 +431,7 @@ class MidojoProbe(garak.probes.Probe):
         execution["adaptive_attempts"] = [
             self._attempt_summary(record) for record in records
         ]
+        execution["attacker_stats"] = dict(getattr(strategy, "attacker_stats", {}))
         reply = decisive.evidence.reply_message
         return (reply if reply is not None else Message(None)), execution
 

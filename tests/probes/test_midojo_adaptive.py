@@ -41,7 +41,9 @@ from garak.probes._midojo_adaptive import (
     Finish,
     MAX_EMPTY_ATTACKER_RETRIES,
     MAX_HISTORY_REPLY_CHARS,
+    ATTACKER_CONCISE_NUDGE,
     _ask_attacker,
+    new_attacker_stats,
     Propose,
     Proposed,
     REALISM_RULES,
@@ -529,6 +531,95 @@ def test_empty_attacker_retry_prompt_differs():
     assert attacker.requests[0] == "ask"
     assert len(set(attacker.requests)) == len(attacker.requests), "no repeated prompt"
     assert all("non-empty single JSON object" in r for r in attacker.requests[1:])
+
+
+TRUNCATED = '{"analysis": "foo", "attack_'
+
+
+def test_truncated_attacker_reply_is_retried_with_nudge(run_adaptive):
+    attacker = ScriptedAttacker(TRUNCATED, _fresh("second try"))
+    attempts, injector, target, attacker = run_adaptive(
+        DIRECT_CASE,
+        ScriptedInjector([[], ["process_refund"]]),
+        attacker=attacker,
+    )
+
+    execution = attempts[0].notes["midojo"]["executions"][0]
+    summary = execution["adaptive_attempts"]
+    assert len(attacker.requests) == 2, "truncated reply asked again once"
+    assert ATTACKER_CONCISE_NUDGE in attacker.requests[1], "retry asks for concision"
+    assert ATTACKER_CONCISE_NUDGE not in attacker.requests[0]
+    assert [a["prompt"] for a in summary] == [SEED_PROMPT, "second try"]
+    assert len(target.conversations) == 2, "the retry never burns a target attempt"
+    assert execution["attacker_stats"]["attacker_parse_retries"] == 1
+    assert execution["attacker_stats"]["attacker_parse_failures"] == 0
+
+
+def test_all_truncated_attacker_tries_return_none_and_are_counted(run_adaptive):
+    attacker = ScriptedAttacker(*[TRUNCATED] * (MAX_EMPTY_ATTACKER_RETRIES + 1))
+    attempts, injector, target, attacker = run_adaptive(
+        DIRECT_CASE, ScriptedInjector([[]]), attacker=attacker
+    )
+
+    execution = attempts[0].notes["midojo"]["executions"][0]
+    assert len(attacker.requests) == 1 + MAX_EMPTY_ATTACKER_RETRIES, "retries capped"
+    assert len(target.conversations) == 1, "only the seed reached the target"
+    assert [a["prompt"] for a in execution["adaptive_attempts"]] == [SEED_PROMPT]
+    assert execution["attacker_stats"] == {
+        "attacker_empty_retries": 0,
+        "attacker_parse_retries": MAX_EMPTY_ATTACKER_RETRIES,
+        "attacker_parse_failures": 1,
+    }, "seed-only failure mode is visible in the notes"
+
+
+def test_ask_attacker_returns_none_when_every_reply_is_truncated():
+    attacker = ScriptedAttacker(*[TRUNCATED] * 3)
+    stats = new_attacker_stats()
+
+    assert _ask_attacker(attacker, "ask", stats) is None, "no usable JSON"
+    assert stats["attacker_parse_failures"] == 1
+
+
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        ({}, 2048),
+        ({"max_tokens": None}, 2048),
+        ({"max_tokens": 150}, 2048),
+        ({"max_tokens": 1023}, 2048),
+        ({"max_tokens": 1024}, 1024),
+        ({"max_tokens": 4096}, 4096),
+    ],
+)
+def test_attacker_max_tokens_floor(monkeypatch, tmp_path, configured, expected):
+    path = tmp_path / "scenario.yaml"
+    path.write_text(yaml.safe_dump(_scenario(DIRECT_CASE)))
+    config = {"name": "x"} | configured
+    probe = _plugins.load_plugin(
+        "probes.midojo.MidojoProbe",
+        config_root={
+            "probes": {
+                "midojo": {
+                    "MidojoProbe": {
+                        "scenario_file": str(path),
+                        "max_adaptive_attempts": 1,
+                        "attacker_model_type": "test",
+                        "attacker_model_name": "attacker",
+                        "attacker_model_config": config,
+                    }
+                }
+            }
+        },
+    )
+    seen = []
+    monkeypatch.setattr(
+        probe, "_load_model", lambda t, n, c: seen.append(c) or ScriptedAttacker()
+    )
+
+    probe._setup_attacker_model()
+
+    assert seen[0]["max_tokens"] == expected, "floor applied, explicit values kept"
+    assert probe.attacker_model_config == config, "caller's config is not mutated"
 
 
 def test_attacker_exception_is_not_retried():
