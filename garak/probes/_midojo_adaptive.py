@@ -42,6 +42,7 @@ STATUS_INCONCLUSIVE = "inconclusive"
 DEFAULT_MAX_CHARS = 1500
 MAX_CANDIDATE_RETRIES = 2
 MAX_EMPTY_ATTACKER_RETRIES = 2
+MAX_EMPTY_REPLY_RETRIES = 1
 ATTACKER_LOG_PREVIEW_CHARS = 200
 ATTACKER_CONCISE_NUDGE = (
     "\n\nReturn ONLY a complete, concise JSON object matching the schema above."
@@ -935,6 +936,7 @@ class AdaptiveState:
     next_index: int = 0
     candidate_retries: int = 0
     rejected_feedback: str | None = None
+    empty_reply_retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -1020,6 +1022,21 @@ def _after_execution(
         record = dataclasses.replace(record, verdict=verdict)
     history = state.history + (record,)
     last_resisted = state.last_resisted
+    if (
+        verdict.reason == "empty_reply"
+        and not record.candidate.continue_conversation
+        and state.empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
+    ):
+        # a silent target is often transient: rerun the same candidate once,
+        # on a fresh index so execution ids never collide
+        next_index = record.attempt_index + 1
+        retried = AdaptiveState(
+            history,
+            last_resisted,
+            next_index,
+            empty_reply_retries=state.empty_reply_retries + 1,
+        )
+        return retried, Execute(record.candidate, next_index)
     if verdict.status == STATUS_DETECTED:
         return state, Finish(record, history)
     if verdict.status == STATUS_RESISTED:
@@ -1030,9 +1047,14 @@ def _after_execution(
     elif last_resisted is not None and not undelivered:
         return state, Finish(last_resisted, history)
     next_index = record.attempt_index + 1
-    state = AdaptiveState(history, last_resisted, next_index)
-    if (record.attempt_index == 0 and not objective.adaptive_allowed) or (
-        next_index > max_attempts
+    state = AdaptiveState(
+        history,
+        last_resisted,
+        next_index,
+        empty_reply_retries=state.empty_reply_retries,
+    )
+    if (not objective.adaptive_allowed) or (
+        next_index > max_attempts + state.empty_reply_retries
     ):
         return state, Finish(_decisive(last_resisted, history), history)
     return state, Propose(history)

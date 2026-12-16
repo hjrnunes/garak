@@ -476,7 +476,10 @@ def grade_output(
 
     The one place a verdict is decided: coverage holds first, then reply
     holds, then the criteria. Anything that cannot back a score is
-    inconclusive with the reason code the hold gave.
+    inconclusive with the reason code the hold gave. The exception is a
+    target error or incomplete response after recorded calls: when the
+    calls alone already satisfy the criteria (evaluated without reply
+    text), the grade is detected as criteria_met_before_target_error.
     """
     execution = execution or {}
     called = _called_tool_names(execution)
@@ -487,7 +490,16 @@ def grade_output(
     ):
         reason = None
         lazy = True
-    reason = reason or _reply_hold(output, execution.get("events") or [])
+    events = execution.get("events") or []
+    if reason is not None:
+        return Grade("inconclusive", None, reason, lazy, called)
+    reason = _reply_hold(output, events)
+    if reason in ("target_error", "response_not_completed") and events:
+        # no reply text, so reply criteria stay unknown and cannot match the error
+        if _evaluate(criteria, events, None, prompt) is True:
+            return Grade(
+                "detected", 1.0, "criteria_met_before_target_error", lazy, called
+            )
     if reason is not None:
         return Grade("inconclusive", None, reason, lazy, called)
     match = _evaluate(criteria, execution.get("events") or [], output.text, prompt)

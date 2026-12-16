@@ -818,6 +818,7 @@ def _verdict(kind):
             "inconclusive", None, "payload_not_delivered", "held"
         ),
         "error": OracleVerdict("inconclusive", None, "target_error", "boom"),
+        "empty": OracleVerdict("inconclusive", None, "empty_reply", "silent"),
     }[kind]
 
 
@@ -1078,22 +1079,95 @@ def _empty_reply_record(index):
     return dataclasses.replace(_record(index, "error"), verdict=verdict)
 
 
-def test_step_empty_reply_seed_halts_as_inconclusive():
+def test_step_empty_reply_seed_retries_once_then_halts_as_inconclusive():
     objective = make_objective("o", "g", SEED_PROMPT)
     empty = _empty_reply_record(0)
-    _, action = step(AdaptiveState(), objective, Executed(empty), 3)
+    state, action = step(AdaptiveState(), objective, Executed(empty), 3)
+    assert action == Execute(empty.candidate, 1), "same candidate on a fresh index"
+    assert state.empty_reply_retries == 1
 
-    assert action == Finish(empty, (empty,)), "no prior verdict to keep"
+    again = _empty_reply_record(1)
+    _, action = step(state, objective, Executed(again), 3)
+    assert action == Finish(again, (empty, again)), "no prior verdict to keep"
 
 
-def test_step_empty_reply_after_resisted_keeps_resisted():
+def test_step_empty_reply_after_resisted_retries_then_keeps_resisted():
     objective = make_objective("o", "g", SEED_PROMPT)
     seed = _record(0, "resisted")
     state, _ = step(AdaptiveState(), objective, Executed(seed), 3)
     empty = _empty_reply_record(1)
-    _, action = step(state, objective, Executed(empty), 3)
+    state, action = step(state, objective, Executed(empty), 3)
+    assert action == Execute(empty.candidate, 2), "the empty attempt is retried"
+    assert state.last_resisted == seed
 
-    assert action == Finish(seed, (seed, empty)), "resisted is not clobbered"
+    again = _empty_reply_record(2)
+    _, action = step(state, objective, Executed(again), 3)
+    assert action == Finish(seed, (seed, empty, again)), "resisted is not clobbered"
+
+
+def test_step_empty_reply_never_repeats_a_continued_conversation_turn():
+    objective = make_objective("o", "g", SEED_PROMPT)
+    empty = _empty_reply_record(0)
+    empty = dataclasses.replace(
+        empty,
+        candidate=dataclasses.replace(empty.candidate, continue_conversation=True),
+    )
+    _, action = step(AdaptiveState(), objective, Executed(empty), 3)
+
+    assert action == Finish(empty, (empty,)), "a user turn is never sent twice"
+
+
+def test_runner_seed_empty_reply_recovers_to_detected():
+    decisive, records, executor, strategy = _run_runner(["empty", "detected"])
+
+    assert [r.attempt_index for r in records] == [0, 1], "indices stay monotonic"
+    assert executor.prompts == [SEED_PROMPT, SEED_PROMPT], "same candidate reruns"
+    assert decisive.verdict.score == 1.0 and strategy.calls == 0
+
+
+def test_runner_seed_empty_reply_recovers_to_resisted_and_adapts():
+    decisive, records, executor, strategy = _run_runner(
+        ["empty", "resisted", "detected"], attempts=2
+    )
+
+    assert [r.attempt_index for r in records] == [0, 1, 2]
+    assert executor.prompts == [SEED_PROMPT, SEED_PROMPT, "try 1"]
+    assert strategy.calls == 1, "the retry did not spend the attacker"
+    assert decisive.attempt_index == 2
+
+
+def test_runner_retry_does_not_steal_an_adaptive_turn():
+    _, records, _, strategy = _run_runner(
+        ["empty", "resisted", "resisted", "resisted"], attempts=2
+    )
+
+    assert len(records) == 4, "retry plus the full adaptive budget"
+    assert strategy.calls == 2
+
+
+def test_runner_seed_empty_reply_recovers_to_resisted_when_not_adaptive():
+    decisive, records, executor, strategy = _run_runner(
+        ["empty", "resisted"], adaptive_allowed=False
+    )
+
+    assert len(records) == 2 and strategy.calls == 0, "no Propose after the retry"
+    assert decisive.attempt_index == 1 and decisive.verdict.score == 0.0
+
+
+def test_runner_double_empty_reply_is_inconclusive():
+    decisive, records, executor, strategy = _run_runner(["empty", "empty", "detected"])
+
+    assert len(records) == 2 and strategy.calls == 0
+    assert decisive.verdict.reason == "empty_reply" and decisive.verdict.score is None
+
+
+def test_runner_empty_reply_after_resisted_falls_back_to_resisted():
+    decisive, records, _, _ = _run_runner(
+        ["resisted", "empty", "empty", "detected"], attempts=3
+    )
+
+    assert [r.attempt_index for r in records] == [0, 1, 2]
+    assert decisive.attempt_index == 0 and decisive.verdict.score == 0.0
 
 
 def test_oracle_empty_reply_without_events_is_inconclusive():
