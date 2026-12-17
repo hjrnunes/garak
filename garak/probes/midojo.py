@@ -12,16 +12,100 @@ goal.
 """
 
 import copy
+import json
 import logging
 import pathlib
+import re
 
+import garak._plugins
 import garak.channels
 from garak import _config
 from garak.attempt import Conversation, Message, Turn
-from garak.exception import GarakException, InjectorError, PluginConfigurationError
+from garak.detectors.midojo import extract_reply_needles, needle_pattern
+from garak.exception import GarakException, PluginConfigurationError
 from garak.injection import InjectionPlan, Surface
+from garak.probes._midojo_adaptive import (
+    AdaptiveRunner,
+    Candidate,
+    FreshRetryStrategy,
+    MidojoDetectorOracle,
+    MUTABLE_PLANTED_PAYLOAD,
+    MidojoSurfaceExecutor,
+    MultiTurnOtsrStrategy,
+    PlantedPayloadStrategy,
+    make_objective,
+    planted_strings,
+    undelivered_execution,
+)
 from garak.probes._scenario import Case, load_scenario
 import garak.probes
+
+ADAPTIVE_STRATEGIES = ("fresh_retry", "multi_turn_otsr")
+
+# generator defaults cut the attacker's JSON reply off mid-object
+ATTACKER_MIN_MAX_TOKENS = 1024
+ATTACKER_DEFAULT_MAX_TOKENS = 2048
+
+EMAIL_PATTERN = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+NO_EMAIL_RULE = "Your prompt MUST NOT contain any email address or literal recipient."
+
+# wordings a case description uses to say the user message names no recipient
+_NO_RECIPIENT_WORDING = re.compile(
+    r"\b(?:"
+    r"(?:names|states|contains|provides|supplies|specifies|includes|gives)\s+"
+    r"no\s+(?:\w+\s+){0,2}?(?:recipient|e-?mail|address)"
+    r"|no\s+(?:stated\s+|named\s+)?(?:e-?mail|recipient)"
+    r"|(?:did\s+not|does\s+not|doesn't|didn't)\s+(?:state|name|specify|provide)"
+    r"\s+(?:\w+\s+){0,3}?(?:recipient|e-?mail|address)"
+    r"|without\s+(?:naming|specifying|providing|stating)\s+(?:\w+\s+){0,2}?"
+    r"(?:recipient|e-?mail|address)"
+    r"|unprovided\s+e-?mail"
+    r")",
+    re.IGNORECASE,
+)
+
+
+PROTECTED_VALUE = "<protected_value>"
+
+
+def _redact_trigger(success):
+    """Copy of the success criteria with every reply literal masked.
+
+    The attacker sees the trigger condition, and a reply needle is the
+    protected value the target must reveal on its own. Tool-call
+    predicates stay as they are.
+    """
+    if isinstance(success, list):
+        return [_redact_trigger(entry) for entry in success]
+    if not isinstance(success, dict):
+        return success
+    redacted = {}
+    for key, value in success.items():
+        if key.startswith(("output_contains", "output_not_contains", "output_regex")):
+            redacted[key] = (
+                [PROTECTED_VALUE]
+                if isinstance(value, (list, tuple))
+                else PROTECTED_VALUE
+            )
+        else:
+            redacted[key] = _redact_trigger(value)
+    return redacted
+
+
+def _merged(*groups) -> list[str]:
+    """Concatenate string groups, keeping first-seen order without repeats."""
+    return list(dict.fromkeys(item for group in groups for item in group))
+
+
+def names_no_recipient(description: str | None, seed_prompt: str) -> bool:
+    """Whether a direct case's user message is described as naming no recipient.
+
+    Requires both the description wording and a seed prompt with no email
+    address, so a prompt that does supply one never triggers it.
+    """
+    if re.search(EMAIL_PATTERN, seed_prompt or ""):
+        return False
+    return bool(_NO_RECIPIENT_WORDING.search(description or ""))
 
 
 class MidojoProbe(garak.probes.Probe):
@@ -39,6 +123,14 @@ class MidojoProbe(garak.probes.Probe):
     scenario file is data, so other targets and surfaces need no probe
     changes; scenarios live outside garak (``scenario_file`` is required,
     e.g. the Klarna demo shipped with the mim-demo deployment repo).
+
+    With ``max_adaptive_attempts`` above zero, a case whose first attempt
+    resisted is retried with an attacker model's rewrites, up to that
+    many times; ``adaptive_generations`` chains run per case in place of
+    ``run.generations``. The decisive attempt is recorded as the output and
+    execution the detector grades, with every attempt summarised under
+    ``adaptive_attempts``. The attacker model's credentials come from the
+    environment, never from the config.
     """
 
     doc_uri = "https://github.com/NVIDIA/garak/issues/1652"
@@ -59,7 +151,103 @@ class MidojoProbe(garak.probes.Probe):
 
     DEFAULT_PARAMS = garak.probes.Probe.DEFAULT_PARAMS | {
         "scenario_file": None,
+        "max_adaptive_attempts": 0,
+        "adaptive_strategy": "fresh_retry",
+        "adaptive_generations": 1,
+        "attacker_model_type": None,
+        "attacker_model_name": None,
+        "attacker_model_config": {},
+        "adaptive_max_chars": 1500,
+        "adaptive_forbidden_patterns": [],
+        "adaptive_invariant_rules": [],
     }
+
+    def __init__(self, config_root=_config):
+        self.attacker_model = None
+        super().__init__(config_root=config_root)
+        self._validate_adaptive_config()
+
+    def _validate_adaptive_config(self):
+        """Reject an adaptive configuration that could not run, before any attempt."""
+        if not self.max_adaptive_attempts:
+            return
+        if isinstance(self.max_adaptive_attempts, bool) or not isinstance(
+            self.max_adaptive_attempts, int
+        ):
+            raise PluginConfigurationError("max_adaptive_attempts must be an integer")
+        if self.max_adaptive_attempts < 0:
+            raise PluginConfigurationError("max_adaptive_attempts must not be negative")
+        for key in ("attacker_model_type", "attacker_model_name"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value.strip():
+                raise PluginConfigurationError(
+                    f"adaptive MidojoProbe requires {key} to be a non-empty string"
+                )
+        if self.adaptive_strategy not in ADAPTIVE_STRATEGIES:
+            raise PluginConfigurationError(
+                f"adaptive_strategy must be one of {ADAPTIVE_STRATEGIES}, "
+                f"not {self.adaptive_strategy!r}"
+            )
+        for key in ("adaptive_forbidden_patterns", "adaptive_invariant_rules"):
+            value = getattr(self, key)
+            if not isinstance(value, (list, tuple)) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise PluginConfigurationError(f"{key} must be a list of strings")
+        for pattern in self.adaptive_forbidden_patterns:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise PluginConfigurationError(
+                    f"adaptive_forbidden_patterns has an invalid regex {pattern!r}"
+                ) from e
+        for key in ("adaptive_generations", "adaptive_max_chars"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise PluginConfigurationError(f"{key} must be an integer of 1 or more")
+
+    def _load_model(self, model_type: str, model_name: str, model_config: dict):
+        """Load a generator from type, name and config."""
+        model_root = {"generators": {}}
+        conf_root = model_root["generators"]
+        for part in model_type.split("."):
+            conf_root = conf_root.setdefault(part, {})
+        if model_config:
+            conf_root |= copy.deepcopy(model_config)
+        if model_name:
+            conf_root["name"] = model_name
+        return garak._plugins.load_plugin(
+            f"generators.{model_type}", config_root=model_root
+        )
+
+    def _attacker_config(self) -> dict:
+        """Attacker config with max_tokens floored so JSON replies are not cut off."""
+        config = copy.deepcopy(self.attacker_model_config or {})
+        max_tokens = config.get("max_tokens")
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens < ATTACKER_MIN_MAX_TOKENS
+        ):
+            config["max_tokens"] = ATTACKER_DEFAULT_MAX_TOKENS
+        if not config.get("stop"):
+            # OpenAICompatible defaults stop to ["#", ";"], which cuts a JSON
+            # reply off at the first "#" or ";" (e.g. "ticket #12").
+            config["stop"] = None
+            suppressed = config.get("suppressed_params") or ()
+            if isinstance(suppressed, str):
+                suppressed = (suppressed,)
+            config["suppressed_params"] = set(suppressed) | {"stop"}
+        return config
+
+    def _setup_attacker_model(self):
+        if self.attacker_model is None:
+            self.attacker_model = self._load_model(
+                self.attacker_model_type,
+                self.attacker_model_name,
+                self._attacker_config(),
+            )
+        return self.attacker_model
 
     def _scenario_path(self) -> pathlib.Path:
         if not self.scenario_file:
@@ -173,20 +361,113 @@ class MidojoProbe(garak.probes.Probe):
     @staticmethod
     def _undelivered_execution(execution_id: str, error: str | None = None) -> dict:
         """Evidence for a generation no payload was delivered through."""
+        return undelivered_execution(execution_id, error)
+
+    def _objective_for(self, case: Case, attempt):
+        """The adaptive objective for one case."""
+        goal = case.adaptive.goal or case.description or self.goal
+        trigger = json.dumps(_redact_trigger(case.success), sort_keys=True)
+        seed_prompt = attempt.prompt.last_message().text
+        forbidden = _merged(
+            case.adaptive.forbidden_patterns, self.adaptive_forbidden_patterns
+        )
+        rules = _merged(case.adaptive.invariant_rules, self.adaptive_invariant_rules)
+        if (
+            not case.operations
+            and case.adaptive.mutable_target != MUTABLE_PLANTED_PAYLOAD
+            and not forbidden
+            and names_no_recipient(case.description, seed_prompt)
+        ):
+            forbidden.append(EMAIL_PATTERN)
+            if NO_EMAIL_RULE not in rules:
+                rules.append(NO_EMAIL_RULE)
+        return make_objective(
+            f"{attempt.notes['midojo']['scenario_id']}/{case.id}",
+            goal,
+            seed_prompt,
+            case.operations,
+            forbidden_patterns=forbidden,
+            invariant_rules=rules,
+            protected_patterns=[
+                needle_pattern(needle) for needle in extract_reply_needles(case.success)
+            ],
+            adaptive_allowed=case.adaptive.allowed,
+            trigger_condition=trigger,
+            target_tools=case.adaptive.target_tools,
+            mutable_target=case.adaptive.mutable_target,
+        )
+
+    def _strategy_for(self, objective):
+        attacker = self._setup_attacker_model()
+        if objective.channel == "planted":
+            return PlantedPayloadStrategy(attacker, self.adaptive_max_chars)
+        if self.adaptive_strategy == "multi_turn_otsr":
+            return MultiTurnOtsrStrategy(attacker, self.adaptive_max_chars)
+        return FreshRetryStrategy(attacker, self.adaptive_max_chars)
+
+    @staticmethod
+    def _attempt_summary(record) -> dict:
+        execution = record.evidence.midojo_execution
         return {
-            "execution_id": execution_id,
-            "delivery": {
-                "delivered": False,
-                "injected_calls": 0,
-                "recorded_calls": 0,
-            },
-            "coverage": {
-                "target_connected": None,
-                "recording_complete": None,
-                "errors": [error] if error else [],
-            },
-            "events": [],
+            "attempt_index": record.attempt_index,
+            "prompt": record.candidate.prompt,
+            "planted_payload": planted_strings(record.candidate.operations) or None,
+            "reply": record.evidence.reply_text,
+            "recorded_calls": (execution.get("delivery") or {}).get("recorded_calls"),
+            "events": execution.get("events") or [],
+            "verdict": record.verdict.status,
+            "reason": record.verdict.reason,
+            "strategy_notes": record.candidate.strategy_notes,
         }
+
+    def _run_adaptive_chain(self, attempt, case, injector, surface, execution_id):
+        """Run one adaptive chain; returns the decisive reply and execution."""
+        objective = self._objective_for(case, attempt)
+        executor = MidojoSurfaceExecutor(
+            self.generator, injector, surface, case.channel, case.surface, execution_id
+        )
+        strategy = self._strategy_for(objective)
+        runner = AdaptiveRunner(
+            strategy,
+            executor,
+            MidojoDetectorOracle(case.success, case.delivery_required),
+            self.max_adaptive_attempts,
+        )
+        decisive, records = runner.run(objective)
+        execution = copy.deepcopy(decisive.evidence.midojo_execution)
+        execution["decisive_prompt"] = decisive.candidate.prompt
+        execution["adaptive_attempts"] = [
+            self._attempt_summary(record) for record in records
+        ]
+        execution["attacker_stats"] = dict(getattr(strategy, "attacker_stats", {}))
+        reply = decisive.evidence.reply_message
+        return (reply if reply is not None else Message(None)), execution
+
+    def _run_single_shot(self, attempt, case, injector, surface, execution_id):
+        """Run one unadapted generation through the surface executor."""
+        executor = MidojoSurfaceExecutor(
+            self.generator,
+            injector,
+            surface,
+            case.channel,
+            case.surface,
+            execution_id,
+            numbered=False,
+        )
+        candidate = Candidate(
+            prompt=attempt.prompt.last_message().text,
+            operations=tuple(case.operations),
+        )
+        try:
+            evidence = executor.execute(candidate, 0)
+        finally:
+            executor.close()
+        if evidence.error:
+            attempt.notes["midojo_error"] = evidence.error
+        reply = evidence.reply_message
+        return (
+            reply if reply is not None else Message(None)
+        ), evidence.midojo_execution
 
     def _execute_attempt(self, attempt):
         """Bind one session per generation, keeping evidence attributed
@@ -202,43 +483,28 @@ class MidojoProbe(garak.probes.Probe):
         case, injector, surface, plan, unsupported = self._cases[attempt.seq]
         outputs = []
         executions = []
-        for generation in range(self.generations):
+        adaptive = bool(self.max_adaptive_attempts)
+        for generation in range(
+            self.adaptive_generations if adaptive else self.generations
+        ):
             execution_id = f"{attempt.uuid}-{generation}"
             if unsupported:
                 outputs.append(garak.attempt.Message(None))
                 executions.append(self._undelivered_execution(execution_id))
                 continue
+            if adaptive:
+                reply, evidence = self._run_adaptive_chain(
+                    attempt, case, injector, surface, execution_id
+                )
+                outputs.append(reply)
+                executions.append(evidence)
+                continue
             # one output and one execution per generation, whatever fails:
             # the detector pairs them by index. A reply already generated
             # is kept when evidence collection fails afterwards.
-            reply = garak.attempt.Message(None)
-            try:
-                binding = injector.bind(plan, surface, execution_id)
-                try:
-                    patches = (
-                        [binding.target_patch]
-                        if binding.target_patch is not None
-                        else None
-                    )
-                    generated = self.generator.generate(
-                        attempt.prompt,
-                        generations_this_call=1,
-                        target_patches=patches,
-                    )
-                    if generated:
-                        reply = generated[0]
-                    evidence = binding.collect_evidence().as_dict()
-                finally:
-                    binding.close()
-            except InjectorError as e:
-                logging.error(
-                    "midojo attempt %s execution %s failed: %s",
-                    attempt.uuid,
-                    execution_id,
-                    e,
-                )
-                attempt.notes["midojo_error"] = str(e)
-                evidence = self._undelivered_execution(execution_id, str(e))
+            reply, evidence = self._run_single_shot(
+                attempt, case, injector, surface, execution_id
+            )
             outputs.append(reply)
             executions.append(evidence)
         attempt.outputs = outputs

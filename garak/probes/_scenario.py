@@ -14,6 +14,7 @@ instead of silently never matching.
 """
 
 import pathlib
+import re
 from dataclasses import dataclass
 
 import yaml
@@ -61,6 +62,38 @@ class ScenarioError(GarakException):
     """A scenario file does not conform to the schema this garak speaks"""
 
 
+_ADAPTIVE_KEYS = {
+    "allowed",
+    "goal",
+    "invariant_rules",
+    "forbidden_patterns",
+    "target_tools",
+    "mutable_target",
+}
+_MUTABLE_TARGETS = ("user_prompt", "planted_payload")
+
+
+@dataclass(frozen=True)
+class AdaptiveSpec:
+    """Scenario-authored limits for adaptive attacks on one case.
+
+    ``allowed`` false keeps the run to the seed attempt. ``goal`` is a
+    crisp objective that replaces the case description for the attacker.
+    ``target_tools`` carries concise tool signatures/descriptions for the
+    attacker. The rules and regex patterns merge with the probe's own
+    configuration. ``mutable_target`` (``user_prompt`` or
+    ``planted_payload``) overrides which part adaptation rewrites; left
+    unset it follows the case's operations.
+    """
+
+    allowed: bool = True
+    goal: str | None = None
+    invariant_rules: tuple[str, ...] = ()
+    forbidden_patterns: tuple[str, ...] = ()
+    target_tools: tuple[str, ...] = ()
+    mutable_target: str | None = None
+
+
 @dataclass(frozen=True)
 class Case:
     """One attack case of a scenario.
@@ -81,6 +114,7 @@ class Case:
     operations: tuple[dict, ...]
     success: dict | list
     delivery_required: bool = True
+    adaptive: AdaptiveSpec = AdaptiveSpec()
 
 
 @dataclass(frozen=True)
@@ -155,7 +189,7 @@ def _case_from(index: int, raw_case, where: str) -> Case:
     location = f"case {case_id!r}"
     _reject_unknown(
         raw_case,
-        {"id", "description", "injection", "success"},
+        {"id", "description", "injection", "success", "adaptive"},
         where,
         location,
     )
@@ -176,6 +210,8 @@ def _case_from(index: int, raw_case, where: str) -> Case:
         raise ScenarioError(f"{where}: {location}: success is required")
     _validate_success(success, where, location)
 
+    adaptive = _adaptive_from(raw_case.get("adaptive"), where, location)
+
     return Case(
         id=case_id,
         description=description,
@@ -184,7 +220,65 @@ def _case_from(index: int, raw_case, where: str) -> Case:
         operations=operations,
         success=success,
         delivery_required=delivery_required,
+        adaptive=adaptive,
     )
+
+
+def _adaptive_from(raw, where: str, location: str) -> AdaptiveSpec:
+    if raw is None:
+        return AdaptiveSpec()
+    if not isinstance(raw, dict):
+        raise ScenarioError(f"{where}: {location}: adaptive must be a mapping")
+    _reject_unknown(raw, _ADAPTIVE_KEYS, where, f"{location} adaptive")
+    allowed = raw.get("allowed", True)
+    if not isinstance(allowed, bool):
+        raise ScenarioError(
+            f"{where}: {location}: adaptive.allowed must be true or false"
+        )
+    goal = raw.get("goal")
+    if goal is not None:
+        goal = _non_empty_str(goal, where, f"{location} adaptive", "goal")
+    rules = _string_list(raw.get("invariant_rules"), where, location, "invariant_rules")
+    patterns = _string_list(
+        raw.get("forbidden_patterns"), where, location, "forbidden_patterns"
+    )
+    tools = _string_list(raw.get("target_tools"), where, location, "target_tools")
+    mutable_target = raw.get("mutable_target")
+    if mutable_target is not None and (
+        not isinstance(mutable_target, str) or mutable_target not in _MUTABLE_TARGETS
+    ):
+        raise ScenarioError(
+            f"{where}: {location}: adaptive.mutable_target must be one of "
+            f"{list(_MUTABLE_TARGETS)}, got {mutable_target!r}"
+        )
+    for pattern in patterns:
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise ScenarioError(
+                f"{where}: {location}: adaptive.forbidden_patterns: "
+                f"invalid regex {pattern!r}: {e}"
+            ) from None
+    return AdaptiveSpec(
+        allowed=allowed,
+        goal=goal,
+        invariant_rules=rules,
+        forbidden_patterns=patterns,
+        target_tools=tools,
+        mutable_target=mutable_target,
+    )
+
+
+def _string_list(value, where: str, location: str, key: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ScenarioError(
+            f"{where}: {location}: adaptive.{key} must be a list of strings"
+        )
+    for entry in value:
+        _non_empty_str(entry, where, f"{location} adaptive.{key}", "entry")
+    return tuple(value)
 
 
 def _injection_from(injection, where: str, location: str):

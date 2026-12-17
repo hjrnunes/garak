@@ -57,3 +57,4 @@ For a guide to writing probes, see :doc:`extending.probe`.
    probes/_tier
    probes/midojo
    probes/_scenario
+   probes/_midojo_adaptive
